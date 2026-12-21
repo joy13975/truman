@@ -3,6 +3,7 @@ import os
 import random
 import re
 import secrets
+import shutil
 import sys
 import tempfile
 import time
@@ -12,6 +13,8 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from playwright.async_api import async_playwright
+
+from .media import FrameSample, MediaClip, render_storyboard, sample_frames, scrub_clip
 
 # Headless Chromium shares its platform clipboard across BrowserContexts.
 _CLIPBOARD = """
@@ -157,19 +160,81 @@ class VisualPool:
     async def preflight(self):
         await self._browser(True)
 
+    async def _audio_browser(self, stack: AsyncExitStack, slot: int, sink_name: str, env: dict):
+        pw = await stack.enter_async_context(async_playwright())
+        chromium = "/usr/bin/chromium" if Path("/usr/bin/chromium").exists() else None
+        browser = await pw.chromium.launch(
+            executable_path=chromium,
+            ignore_default_args=["--mute-audio"],
+            args=["--disable-background-networking", "--autoplay-policy=no-user-gesture-required"],
+            env={**os.environ, **env, "PULSE_SINK": sink_name},
+        )
+        stack.push_async_callback(browser.close)
+        return browser
+
+    async def _setup_audio_sink(self, stack: AsyncExitStack, slot: int) -> tuple[str, dict]:
+        if not shutil.which("pulseaudio") or not shutil.which("pactl") or not shutil.which("ffmpeg"):
+            raise RuntimeError("Browser audio capture requires pulseaudio, pactl, and ffmpeg on PATH")
+        runtime_dir = stack.enter_context(tempfile.TemporaryDirectory(prefix=f"truman-pa-{slot}-"))
+        env = {
+            "XDG_RUNTIME_DIR": runtime_dir,
+            "PULSE_RUNTIME_PATH": runtime_dir,
+            "PULSE_SERVER": f"unix:{runtime_dir}/native",
+        }
+        pa = await asyncio.create_subprocess_exec(
+            "pulseaudio",
+            "--daemonize=no",
+            "--exit-idle-time=-1",
+            "--disallow-exit",
+            "--disable-shm=yes",
+            "--load=module-native-protocol-unix",
+            f"--load=module-null-sink sink_name=seat_{slot}",
+            env={**os.environ, **env},
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        stack.push_async_callback(_stop, pa)
+        sink = f"seat_{slot}"
+        for _ in range(50):
+            probe = await asyncio.create_subprocess_exec(
+                "pactl",
+                "list",
+                "short",
+                "sinks",
+                env={**os.environ, **env},
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            out, _ = await probe.communicate()
+            if probe.returncode == 0 and sink.encode() in out:
+                return sink, env
+            await asyncio.sleep(0.05)
+        raise RuntimeError(f"PulseAudio null sink {sink} failed to start")
+
     @asynccontextmanager
     async def open(self, slot: int, root: Path, config: dict):
         async with AsyncExitStack() as stack:
             d = Device(slot, root, config, stack, x11_lock=self.x11_lock)
+            if config.get("audio"):
+                d.audio_sink, d.audio_env = await self._setup_audio_sink(stack, slot)
             if config["surface"] == "desktop":
                 await d.editor(config.get("file", "notes.txt"))
+            elif config.get("audio"):
+                browser = await self._audio_browser(stack, slot, d.audio_sink, d.audio_env)
+                await d.start(browser)
             else:
                 await d.start(await self._browser(d.touch))
             yield d
 
 
 class Device:
-    instructions = 'Screen pixels, origin upper left. Use JSON kind observe, tap x y, hold x y ms, drag x y to_x to_y ms (optional hold_ms before moving), scroll x y dy, key key, type text, wait ms. Optional think_ms is time considering the screen. Fields are separate JSON keys. Desktop opens a file using {"kind":"desktop","file":"name","app":"editor"|"viewer"} (default editor).'
+    instructions = (
+        'Screen pixels, origin upper left. Use JSON kind observe, tap x y, hold x y ms, '
+        'drag x y to_x to_y ms (optional hold_ms before moving), scroll x y dy, key key, '
+        'type text, wait ms, watch ms (optional strategy "change"|"even"|"hybrid", max_frames, fps), '
+        'scrub clip_id (at_ms or start_ms and end_ms). Optional think_ms is time considering the screen. '
+        'Fields are separate JSON keys. Desktop opens a file using {"kind":"desktop","file":"name","app":"editor"|"viewer"} (default editor).'
+    )
 
     def __init__(self, slot, root, config, stack, x11_lock=None):
         self.root = root
@@ -183,8 +248,12 @@ class Device:
         self.context = None
         self.touch = config.get("touch", False)
         self.accessibility = bool(config.get("accessibility", False))
+        self.audio_sink = None
+        self.audio_env = {}
         self.frozen = False
         self.last_event = {}
+        self.last_media: list[MediaClip] = []
+        self._clips: dict[str, list[FrameSample]] = {}
         self.seed = config.get("seed", 0)
         self.rng = random.Random(self.seed)
         self.sigma = 2.5 if self.touch else 1
@@ -294,7 +363,7 @@ class Device:
         self.context.on("page", register)
         self.page = await self.context.new_page()
         self.context.set_default_timeout(8000)
-        self.frozen = "url" not in self.config
+        self.frozen = "url" not in self.config and not self.audio_sink
         if self.frozen:
             epoch = datetime.now(timezone.utc)
             await self.page.clock.install(time=epoch)
@@ -307,7 +376,7 @@ class Device:
         if parts[:2] != urlsplit(self.url)[:2]:
             self.denied.append(parts.netloc)
             await r.abort()
-        elif self.frozen:
+        elif "url" not in self.config:
             site = (self.root / "site").resolve()
             path = (site / unquote(parts.path).lstrip("/")).resolve()
             if path.is_dir():
@@ -405,9 +474,177 @@ class Device:
             if touch:
                 await cdp.detach()
 
+    async def _screenshot(self) -> bytes:
+        if self.env:
+            capture = await asyncio.create_subprocess_exec(
+                sys.executable,
+                "-I",
+                "-c",
+                "from PIL import ImageGrab; import sys; ImageGrab.grab().save(sys.stdout.buffer, 'PNG')",
+                env=self.env,
+                stdout=asyncio.subprocess.PIPE,
+            )
+            try:
+                image, _ = await asyncio.wait_for(capture.communicate(), 4)
+                if capture.returncode:
+                    raise RuntimeError("Screenshot failed")
+                return image
+            finally:
+                await _stop(capture)
+        return await self.page.screenshot(timeout=4000)
+
+    async def _record_audio_start(self, out_path: Path):
+        if not self.audio_sink:
+            return None
+        return await asyncio.create_subprocess_exec(
+            "ffmpeg",
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "pulse",
+            "-i",
+            f"{self.audio_sink}.monitor",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            str(out_path),
+            env={**os.environ, **self.audio_env},
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+
+    async def _record_audio_stop(self, proc, out_path: Path, duration_ms: int) -> MediaClip | None:
+        if proc is None:
+            return None
+        if proc.returncode is None and proc.stdin is not None:
+            try:
+                proc.stdin.write(b"q\n")
+                await proc.stdin.drain()
+            except OSError:
+                pass
+        try:
+            await asyncio.wait_for(proc.wait(), 3)
+        except TimeoutError:
+            await _stop(proc)
+        if out_path.is_file() and out_path.stat().st_size > 44:
+            return MediaClip(
+                kind="audio",
+                mime="audio/wav",
+                data=out_path.read_bytes(),
+                duration_ms=duration_ms,
+                label="audio",
+            )
+        return None
+
+    async def _watch(self, action: dict) -> tuple[str, bytes]:
+        duration_ms = int(action.get("ms", 2000))
+        if not 100 <= duration_ms <= 30000:
+            raise ValueError("Watch duration must be 100–30000 ms")
+        fps = float(action.get("fps", 8.0))
+        if not 1.0 <= fps <= 20.0:
+            raise ValueError("Watch fps must be 1–20")
+        strategy = str(action.get("strategy", "change"))
+        max_frames = min(9, max(1, int(action.get("max_frames", 6))))
+        step_ms = max(25, round(1000.0 / fps))
+
+        audio_tmp = Path(tempfile.mkdtemp(prefix="truman-aud-")) / "watch.wav" if self.audio_sink else None
+        audio_proc = await self._record_audio_start(audio_tmp) if audio_tmp else None
+        frames: list[FrameSample] = []
+        elapsed_ms = 0
+        try:
+            frames.append(FrameSample(timestamp_ms=0, image=await self._screenshot()))
+            while elapsed_ms < duration_ms:
+                dt = min(step_ms, duration_ms - elapsed_ms)
+                await self.delay(dt, "intentional_wait_ms")
+                elapsed_ms += dt
+                frames.append(FrameSample(timestamp_ms=elapsed_ms, image=await self._screenshot()))
+        finally:
+            audio_clip = (
+                await self._record_audio_stop(audio_proc, audio_tmp, elapsed_ms)
+                if audio_tmp is not None
+                else None
+            )
+            if audio_tmp is not None:
+                shutil.rmtree(audio_tmp.parent, ignore_errors=True)
+
+        clip_id = f"clip-{len(self._clips) + 1}"
+        self._clips[clip_id] = frames
+        sampled = sample_frames(frames, strategy=strategy, max_frames=max_frames)
+        timestamps = tuple(f.timestamp_ms for f in sampled.frames)
+        storyboard = render_storyboard(sampled)
+        final_png = sampled.frames[-1].image
+
+        self.last_media = [
+            MediaClip(
+                kind="image",
+                mime="image/png",
+                data=storyboard,
+                duration_ms=sampled.duration_ms,
+                timestamps_ms=timestamps,
+                label=f"storyboard-{strategy}",
+                clip_id=clip_id,
+            ),
+        ]
+        if audio_clip is not None:
+            self.last_media.append(audio_clip)
+        self.last_event["clip_id"] = clip_id
+        self.last_event["sampling"] = {
+            "strategy": strategy,
+            "total_frames": sampled.total_frames,
+            "duration_ms": sampled.duration_ms,
+            "timestamps_ms": list(timestamps),
+        }
+        self.last_event["emulation_limit"] = (
+            f"Video {clip_id} ({sampled.duration_ms}ms) sampled to "
+            f"{len(sampled.frames)}/{sampled.total_frames} frames via '{strategy}' strategy"
+        )
+        ts_label = ", ".join(f"{t}ms" for t in timestamps)
+        surface_info = (
+            "Desktop 960x640"
+            if self.env
+            else f"Browser {self.page.viewport_size} tabs={len(self.context.pages)}"
+        )
+        info = (
+            f"{surface_info}\n"
+            f"[clip_id={clip_id} duration={sampled.duration_ms}ms strategy={strategy} "
+            f"sampled={len(sampled.frames)}/{sampled.total_frames} at {ts_label}; "
+            f"scrub with kind='scrub' clip_id='{clip_id}' at_ms=... or start_ms=... end_ms=...]"
+        )
+        return info, final_png
+
+    def _scrub(self, action: dict) -> tuple[str, bytes]:
+        if not self._clips:
+            raise ValueError("No recorded video clip available to scrub")
+        clip_id = str(action.get("clip_id") or list(self._clips)[-1])
+        frames = self._clips.get(clip_id)
+        if frames is None:
+            raise ValueError(f"Unknown clip_id: {clip_id}. Available: {sorted(self._clips)}")
+        at_ms = int(action["at_ms"]) if action.get("at_ms") is not None else None
+        start_ms = int(action["start_ms"]) if action.get("start_ms") is not None else None
+        end_ms = int(action["end_ms"]) if action.get("end_ms") is not None else None
+        strategy = str(action.get("strategy") or "even")
+        max_frames = min(9, max(1, int(action.get("max_frames") or 4)))
+        clips, meta = scrub_clip(
+            source_frames=frames,
+            at_ms=at_ms,
+            start_ms=start_ms,
+            end_ms=end_ms,
+            strategy=strategy,
+            max_frames=max_frames,
+        )
+        self.last_event["clip_id"] = clip_id
+        self.last_event["scrub"] = meta
+        self.last_media = clips[:-1]
+        ts_label = ", ".join(f"{t}ms" for t in meta["timestamps_ms"])
+        return f"Scrubbed {clip_id} ({meta['mode']}): frame(s) at {ts_label}.", clips[-1].data
+
     async def act(self, a):
         start = time.monotonic()
         modeled = self.frozen and not self.env
+        self.last_media = []
         self.last_event = {
             "intended": a,
             "seed": self.seed,
@@ -421,6 +658,14 @@ class Device:
             "app_response_ms": 0,
         }
         kind = a["kind"]
+        if kind == "watch":
+            info, image = await self._watch(a)
+            self.last_event["wall_ms"] = round(1000 * (time.monotonic() - start))
+            return info, image
+        if kind == "scrub":
+            info, image = self._scrub(a)
+            self.last_event["wall_ms"] = round(1000 * (time.monotonic() - start))
+            return info, image
         if a.get("think_ms"):
             think = int(a["think_ms"])
             if not 0 <= think <= 60000:

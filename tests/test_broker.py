@@ -119,13 +119,25 @@ sys.exit("root failure")""",
                 "input_modalities": ["text"],
                 "supports_tools": True,
                 "supported_reasoning_levels": [{"effort": "medium"}],
-            }
+            },
+            {
+                "id": "custom-av",
+                "input_modalities": ["text", "image", "audio"],
+                "supports_tools": True,
+                "supported_reasoning_levels": [{"effort": "medium"}],
+            },
         ]
         env = {"TRUMAN_ENDPOINT": "https://api.example/v1", "TRUMAN_KEY": "k", "TRUMAN_MODEL": "custom-text"}
         with patch.dict(os.environ, env, clear=False), patch("truman.broker.fetch_models", return_value=models):
             self.assertEqual(provider(visual=False)[2], "custom-text")
             with self.assertRaises(ValueError):
                 provider(visual=True)
+            with self.assertRaises(ValueError):
+                provider(modalities=("image", "audio"))
+            self.assertEqual(
+                provider(modalities=("image", "audio"), model_override="custom-av")[2],
+                "custom-av",
+            )
 
     def test_provider_reads_config_file_and_fails_loud_when_unconfigured(self):
         import json

@@ -12,8 +12,11 @@ from truman import (
     DeviceObservation,
     DeviceSession,
     Executor,
+    FrameSample,
     IsolationAttestation,
     IsolationError,
+    MediaClip,
+    ModalityError,
     ResponsesExecutor,
     build_report_digest,
     make_responses_ask,
@@ -405,3 +408,202 @@ class SDKTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual([c["type"] for c in content], ["image", "text"])
                     self.assertTrue((Path(tmp) / "ses_mcp/screen-1.png").is_file())
             await dev.close()
+
+    async def test_modality_handshake_fails_loud_and_av_storyboard_scrub_and_window_work(self):
+        import io
+        import wave
+
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wav:
+            wav.setnchannels(1)
+            wav.setsampwidth(2)
+            wav.setframerate(8000)
+            wav.writeframes(b"\x00\x00" * 400)
+        wav_bytes = buf.getvalue()
+
+        opened = False
+
+        class _AVDevice(Device):
+            modalities = frozenset({"image", "audio", "video"})
+            brokered_scope = True
+            default_sampling_strategy = "change"
+
+            async def open(self):
+                nonlocal opened
+                opened = True
+
+            async def act(self, command):
+                if command["kind"] == "watch":
+                    from PIL import Image, ImageDraw
+
+                    def mk(flash: bool) -> bytes:
+                        im = Image.new("RGB", (160, 90), (235, 240, 245))
+                        if flash:
+                            ImageDraw.Draw(im).rectangle([20, 20, 140, 70], fill=(220, 38, 38))
+                        out = io.BytesIO()
+                        im.save(out, format="PNG")
+                        return out.getvalue()
+
+                    frames = [
+                        FrameSample(timestamp_ms=i * 100, image=mk(i == 7))
+                        for i in range(15)
+                    ]
+                    return DeviceObservation(
+                        text="Watched player",
+                        video_frames=frames,
+                        media=[MediaClip(kind="audio", mime="audio/wav", data=wav_bytes, duration_ms=1400)],
+                        sample_max_frames=4,
+                    )
+                return DeviceObservation(text="ok", image=PNG)
+
+        review = {
+            "surface": "custom",
+            "participant": "human",
+            "model_profile": "Listener.",
+            "brief": "Watch and listen.",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            runs = Path(tmp)
+            image_only = _ScriptedExecutor(IsolationAttestation(fresh_session=True, scoped_tools=True))
+            with self.assertRaises(ModalityError):
+                await run_study(
+                    review,
+                    executor=image_only,
+                    device_factory=lambda _s, _seed: _AVDevice(),
+                    out_dir=runs / "blocked",
+                    seeds=[1],
+                )
+            self.assertFalse(opened)
+
+            received = []
+            turn = 0
+
+            async def handle(reader, writer):
+                nonlocal turn
+                header = b""
+                while b"\r\n\r\n" not in header:
+                    header += await reader.read(4096)
+                head, rest = header.split(b"\r\n\r\n", 1)
+                clen = 0
+                for line in head.decode().splitlines():
+                    if line.lower().startswith("content-length:"):
+                        clen = int(line.split(":", 1)[1].strip())
+                while len(rest) < clen:
+                    rest += await reader.read(4096)
+                received.append(json.loads(rest[:clen].decode()))
+                turn += 1
+                state = {"noticed": "clip", "belief": "ok", "mood": "calm", "goal": "check"}
+                if turn == 1:
+                    out = [
+                        {
+                            "type": "function_call",
+                            "call_id": "c1",
+                            "name": "device_use",
+                            "arguments": json.dumps({"action": {"kind": "watch"}, "intent": "Watch", "state": state}),
+                        }
+                    ]
+                elif turn == 2:
+                    out = [
+                        {
+                            "type": "function_call",
+                            "call_id": "c2",
+                            "name": "device_use",
+                            "arguments": json.dumps(
+                                {
+                                    "action": {"kind": "scrub", "clip_id": "clip-1", "at_ms": 700},
+                                    "intent": "Scrub flash",
+                                    "state": state,
+                                }
+                            ),
+                        }
+                    ]
+                elif turn == 3:
+                    out = [
+                        {
+                            "type": "function_call",
+                            "call_id": "c3",
+                            "name": "device_use",
+                            "arguments": json.dumps({"action": {"kind": "observe"}, "intent": "Observe", "state": state}),
+                        }
+                    ]
+                else:
+                    out = [{"type": "message", "content": [{"type": "output_text", "text": "Saw flash and heard audio."}]}]
+                sse = f'data: {json.dumps({"type": "response.completed", "response": {"model": "av", "usage": {"total_tokens": 50}, "output": out}})}\n\n'.encode()
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                    + f"Content-Length: {len(sse)}\r\nConnection: close\r\n\r\n".encode()
+                    + sse
+                )
+                await writer.drain()
+                writer.close()
+                await writer.wait_closed()
+
+            server = await asyncio.start_server(handle, "127.0.0.1", 0)
+            port = server.sockets[0].getsockname()[1]
+            try:
+                ex = ResponsesExecutor(
+                    endpoint=f"http://127.0.0.1:{port}",
+                    api_key="tok",
+                    model="av-model",
+                    supported_modalities=frozenset({"text", "image", "audio"}),
+                    media_window=1,
+                )
+                rep = await run_study(
+                    review,
+                    executor=ex,
+                    device_factory=lambda _s, _seed: _AVDevice(),
+                    out_dir=runs / "av_ok",
+                    seeds=[2],
+                )
+                self.assertEqual(rep["status"], "completed")
+                # Turn 2 received storyboard image + final image + input_audio with audio_url
+                t2_outputs = [m for m in received[1]["input"] if m.get("type") == "function_call_output"]
+                t2_types = [p["type"] for p in t2_outputs[0]["output"]]
+                self.assertIn("input_audio", t2_types)
+                self.assertEqual(t2_types.count("input_image"), 2)
+                audio_part = next(p for p in t2_outputs[0]["output"] if p["type"] == "input_audio")
+                self.assertTrue(audio_part["audio_url"].startswith("data:audio/wav;base64,"))
+                # Turn 4 with media_window=1 compacted earlier media outputs while keeping latest
+                t4_outputs = [m for m in received[3]["input"] if m.get("type") == "function_call_output"]
+                self.assertFalse(any(p["type"] in ("input_image", "input_audio") for p in t4_outputs[0]["output"]))
+                self.assertTrue(any(p["type"] == "input_image" for p in t4_outputs[2]["output"]))
+                digest = build_report_digest(runs, "av_ok")
+                media_kinds = [m["kind"] for m in digest["sessions"][0]["media"]]
+                self.assertIn("audio", media_kinds)
+                self.assertIn("image", media_kinds)
+
+                # Verify scrub also works via MCP AudioContent + ImageContent
+                events = []
+                dev2 = _AVDevice()
+                await dev2.open()
+                sess = DeviceSession(
+                    "ses_av_mcp",
+                    dev2,
+                    seed=3,
+                    human=False,
+                    out_dir=runs / "mcp",
+                    emit=events.append,
+                    supported_modalities=frozenset({"text", "image", "audio"}),
+                )
+                async with serve_device_mcp(sess) as url:
+                    import httpx
+
+                    async with httpx.AsyncClient() as client:
+                        res = await client.post(
+                            url,
+                            headers={"Accept": "application/json, text/event-stream"},
+                            json={
+                                "jsonrpc": "2.0",
+                                "id": 1,
+                                "method": "tools/call",
+                                "params": {"name": "use", "arguments": {"action": {"kind": "watch"}, "intent": "Watch"}},
+                            },
+                        )
+                        self.assertEqual(res.status_code, 200)
+                        types = [c["type"] for c in res.json()["result"]["content"]]
+                        self.assertIn("audio", types)
+                        self.assertEqual(types.count("image"), 2)
+                await dev2.close()
+            finally:
+                server.close()
+                await server.wait_closed()

@@ -293,3 +293,58 @@ class ScreenTest(unittest.IsolatedAsyncioTestCase):
         async with self.pool.open(1, root, dict(surface="browser", accessibility=True)) as d:
             info, _ = await d.act(dict(kind="a11y"))
             self.assertIn("Export", info)
+
+    async def test_browser_watch_catches_transient_flash_and_scrub_recovers_frame(self):
+        root = self.fixture(
+            "flash",
+            """<style>body{margin:0;background:#f0f4f8}#toast{display:none;position:fixed;inset:20px;background:#dc2626}</style>
+            <div id="toast"></div>
+            <script>
+            setTimeout(()=>{document.getElementById('toast').style.display='block'}, 900)
+            setTimeout(()=>{document.getElementById('toast').style.display='none'}, 1150)
+            </script>""",
+        )
+        async with self.pool.open(0, root, dict(surface="browser")) as d:
+            info, final_png = await d.act(
+                dict(kind="watch", ms=2000, fps=10, strategy="change", max_frames=5)
+            )
+            self.assertIn("clip-1", info)
+            self.assertEqual(len(d.last_media), 1)
+            self.assertEqual(color(final_png), (240, 244, 248))
+            sampled_ts = d.last_event["sampling"]["timestamps_ms"]
+            self.assertTrue(any(900 <= t <= 1150 for t in sampled_ts), sampled_ts)
+
+            _, scrubbed = await d.act(dict(kind="scrub", clip_id="clip-1", at_ms=1000))
+            self.assertEqual(color(scrubbed), (220, 38, 38))
+
+    async def test_browser_audio_watch_captures_isolated_waveform_when_pulse_available(self):
+        import shutil
+        import struct
+        import wave
+
+        if not (shutil.which("pulseaudio") and shutil.which("pactl") and shutil.which("ffmpeg")):
+            self.skipTest("pulseaudio/ffmpeg only installed in runtime container")
+        root = self.fixture(
+            "tone",
+            """<body><button id="go" style="width:200px;height:120px">Play</button>
+            <script>
+            document.getElementById('go').onclick = () => {
+              const ctx = new AudioContext();
+              const osc = ctx.createOscillator();
+              osc.frequency.value = 440;
+              osc.connect(ctx.destination);
+              osc.start();
+              setTimeout(() => osc.stop(), 1200);
+            };
+            </script></body>""",
+        )
+        async with self.pool.open(2, root, dict(surface="browser", audio=True)) as d:
+            await d.act(dict(kind="tap", x=80, y=60))
+            await d.act(dict(kind="watch", ms=1000, fps=4, strategy="even", max_frames=3))
+            audio_clips = [c for c in d.last_media if c.kind == "audio"]
+            self.assertEqual(len(audio_clips), 1)
+            with wave.open(BytesIO(audio_clips[0].data), "rb") as w:
+                raw = w.readframes(w.getnframes())
+            samples = struct.unpack(f"<{len(raw) // 2}h", raw)
+            peak = max((abs(s) for s in samples), default=0)
+            self.assertGreater(peak, 500)

@@ -112,7 +112,7 @@ class Session:
         self.closed = False
 
     async def use(self, action, state, intent):
-        from mcp.types import ImageContent, TextContent
+        from mcp.types import AudioContent, ImageContent, TextContent
 
         from .runtime import emit
 
@@ -144,6 +144,26 @@ class Session:
                 text, png = await self.device.act({"kind": "observe"})
             image = None
             reply = []
+            media_records = []
+            for idx, clip in enumerate(getattr(self.device, "last_media", ()) or ()):
+                rel = f"{self.sid}/{clip.kind}-{self.step}-{idx}{clip.extension()}"
+                encoded = base64.b64encode(clip.data).decode()
+                emit("file", path=rel, data=encoded)
+                media_records.append(
+                    {
+                        "kind": clip.kind,
+                        "mime": clip.mime,
+                        "path": rel,
+                        "label": clip.label,
+                        "duration_ms": clip.duration_ms,
+                        "timestamps_ms": list(clip.timestamps_ms),
+                        "clip_id": clip.clip_id,
+                    }
+                )
+                if clip.kind == "image":
+                    reply.append(ImageContent(type="image", data=encoded, mimeType=clip.mime))
+                elif clip.kind == "audio":
+                    reply.append(AudioContent(type="audio", data=encoded, mimeType=clip.mime))
             if png:
                 image = f"{self.sid}/screen-{self.step}.png"
                 encoded = base64.b64encode(png).decode()
@@ -151,14 +171,15 @@ class Session:
                 reply.append(ImageContent(type="image", data=encoded, mimeType="image/png"))
             if text:
                 reply.append(TextContent(type="text", text=text))
-            emit(
-                "after",
-                **info,
+            after_kwargs = dict(
                 text=text,
                 image=image,
                 physical=getattr(self.device, "last_event", None),
                 elapsed=time.monotonic() - t,
             )
+            if media_records:
+                after_kwargs["media"] = media_records
+            emit("after", **info, **after_kwargs)
             if getattr(self.device, "crashed", False):
                 self.interrupted = True
                 self.stop_reason = "app_crash"

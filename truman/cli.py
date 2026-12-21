@@ -27,8 +27,13 @@ def access(review):
             )
         case "browser":
             mode = "same origin only" if review.get("url") else "offline"
-            extra = ", accessibility tree enabled" if review.get("accessibility") else ""
-            return f"browser and desktop apps (editor, viewer), {mode}{extra}"
+            extras = []
+            if review.get("accessibility"):
+                extras.append("accessibility tree enabled")
+            if review.get("audio"):
+                extras.append("isolated audio enabled")
+            suffix = ", " + ", ".join(extras) if extras else ""
+            return f"browser and desktop apps (editor, viewer), {mode}{suffix}"
         case "desktop":
             return "desktop apps (editor, viewer), offline (Linux Xvfb emulation)"
         case "ios":
@@ -59,6 +64,7 @@ def parser():
     prepare.add_argument("--surface", choices=("terminal", "browser", "desktop", "ios"))
     prepare.add_argument("--url", help="Target URL for browser surface")
     prepare.add_argument("--touch", action="store_true", help="Enable touch viewport and touch events")
+    prepare.add_argument("--audio", action="store_true", help="Enable isolated browser audio capture")
     prepare.add_argument("--accessibility", action="store_true", help="Enable accessibility tree snapshot action")
     prepare.add_argument("--file", help="Starting workspace file for desktop surface")
     prepare.add_argument("--app", help="Path to iOS .app bundle for ios surface")
@@ -230,6 +236,27 @@ def build_report_digest(runs_dir: Path, run_id: str | None = None) -> dict:
         sid = p.get("id")
         trace = by_session.get(sid, [])
         screens = [str((folder / e["image"]).resolve()) for e in trace if e.get("op") == "after" and e.get("image")]
+        media = [
+            {
+                **{k: v for k, v in item.items() if k != "path"},
+                "path": str((folder / item["path"]).resolve()),
+            }
+            for e in trace
+            if e.get("op") == "after"
+            for item in (e.get("media") or [])
+            if item.get("path")
+        ]
+        for e in trace:
+            src_vid = (e.get("meta") or {}).get("source_video")
+            if e.get("op") == "after" and src_vid:
+                media.append(
+                    {
+                        "kind": "video",
+                        "label": "source-video",
+                        "clip_id": (e.get("meta") or {}).get("clip_id"),
+                        "path": str((folder / src_vid).resolve()),
+                    }
+                )
         actions = [
             {
                 "step": e.get("step"),
@@ -251,6 +278,7 @@ def build_report_digest(runs_dir: Path, run_id: str | None = None) -> dict:
                 "action_count": len(actions),
                 "actions": actions,
                 "screenshots": screens,
+                **({"media": media} if media else {}),
                 "artifacts": sorted(
                     {k for snap in p.get("snapshots", []) for k in snap.keys()} | set((p.get("downloads") or {}).keys())
                 ),
@@ -471,7 +499,7 @@ def reviewed(args, scenario):
         for key in ("surface", "url", "file", "conditions", "participant", "question", "audience", "situation"):
             if getattr(args, key, None):
                 draft[key] = getattr(args, key)
-        for flag in ("touch", "accessibility"):
+        for flag in ("touch", "audio", "accessibility"):
             if getattr(args, flag, False):
                 draft[flag] = True
 

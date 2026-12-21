@@ -42,13 +42,22 @@ def _resolve_connection():
     return endpoint.rstrip("/"), key, model, effort, models_path
 
 
-def _validate_model(model, route, effort, visual):
+def _required_modalities(visual=False, modalities=None):
+    req = set(modalities or ())
+    if visual:
+        req.add("image")
+    return req
+
+
+def _validate_model(model, route, effort, visual=False, modalities=None):
     levels = model.get("supported_reasoning_levels")
     if levels is not None and effort not in [e["effort"] for e in levels]:
         raise ValueError(f"Unavailable route or effort {route} {effort}")
-    modalities = model.get("input_modalities")
-    if visual and modalities is not None and "image" not in modalities:
-        raise ValueError(f"{route} lacks image input")
+    supported = model.get("input_modalities")
+    if supported is not None:
+        missing = sorted(_required_modalities(visual, modalities) - set(supported))
+        if missing:
+            raise ValueError(f"{route} lacks {', '.join(missing)} input")
     if model.get("supports_tools") is False:
         raise ValueError(f"{route} lacks tool support")
 
@@ -70,7 +79,16 @@ def fetch_models(endpoint=None, key=None, models_path=None):
     return payload.get("models") if "models" in payload else payload.get("data", [])
 
 
-def select_candidates(models, benchmarks, *, visual=False, effort="medium", min_score=30, aa_version=None):
+def select_candidates(
+    models,
+    benchmarks,
+    *,
+    visual=False,
+    modalities=None,
+    effort="medium",
+    min_score=30,
+    aa_version=None,
+):
     versions = {b.get("aa_version") for b in benchmarks if b.get("aa_version")}
     if aa_version is None:
         if len(versions) > 1:
@@ -90,7 +108,7 @@ def select_candidates(models, benchmarks, *, visual=False, effort="medium", min_
             continue
         model = by_slug[slug]
         try:
-            _validate_model(model, slug, effort, visual)
+            _validate_model(model, slug, effort, visual, modalities)
         except ValueError:
             continue
         eligible.append(
@@ -118,8 +136,9 @@ def select_candidates(models, benchmarks, *, visual=False, effort="medium", min_
     return {"aa_version": aa_version, "eligible": eligible, "frontier": frontier}
 
 
-def provider(visual=False):
+def provider(visual=False, *, modalities=None, model_override=None):
     endpoint, key, route, effort, models_path = _resolve_connection()
+    route = model_override or route
     if not route:
         raise ValueError("Configure TRUMAN_MODEL (or set \"model\" in ~/.config/truman/config.json)")
     try:
@@ -132,7 +151,7 @@ def provider(visual=False):
     if models and not model:
         raise ValueError(f"Unavailable model or route: {route}")
     if model:
-        _validate_model(model, route, effort, visual)
+        _validate_model(model, route, effort, visual, modalities)
     return endpoint, key, route, effort
 
 
@@ -157,9 +176,12 @@ def receipt(raw):
 
 def invoke(job, out):
     plan = job.get("review", {})
-    endpoint, key, model, effort = provider(
-        job["op"] == "self" or plan.get("surface") in ("browser", "desktop", "ios")
-    )
+    req_modalities = set()
+    if job["op"] == "self" or plan.get("surface") in ("browser", "desktop", "ios"):
+        req_modalities.add("image")
+    if plan.get("audio"):
+        req_modalities.add("audio")
+    endpoint, key, model, effort = provider(modalities=req_modalities)
     out.mkdir(mode=0o700, parents=True, exist_ok=True)
     ios_broker = None
     if plan.get("surface") == "ios":
