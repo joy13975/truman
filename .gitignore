@@ -1,0 +1,8 @@
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+.venv/
+.truman/
+.claude/
+.DS_Store
+*.egg-info/

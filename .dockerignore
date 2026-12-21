@@ -1,0 +1,5 @@
+*
+!truman/
+!truman/*.py
+!skill/
+!skill/SKILL.md
