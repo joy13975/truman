@@ -1,6 +1,8 @@
 import asyncio
+import base64
 import json
 import os
+import re
 import secrets
 import socket
 import sys
@@ -13,6 +15,75 @@ import httpx
 import uvicorn
 from mcp.server.fastmcp import FastMCP
 from starlette.responses import Response
+
+_AUDIO_PLACEHOLDER_RE = re.compile(
+    r"^\[Binary resource [^\]]*\((audio/[A-Za-z0-9.+-]+),\s*\d+\s*bytes\) saved to ([^\]]+)\]$"
+)
+_MAX_AUDIO_INLINE_BYTES = 16 << 20
+
+
+def _match_audio_file(text: str, allowed_dir: Path) -> tuple[str, Path] | None:
+    m = _AUDIO_PLACEHOLDER_RE.match(text.strip())
+    if not m:
+        return None
+    mime, raw_path = m.group(1).lower(), m.group(2).strip()
+    try:
+        resolved = Path(raw_path).resolve(strict=True)
+        root = allowed_dir.resolve()
+    except OSError:
+        return None
+    if not resolved.is_relative_to(root) or not resolved.is_file():
+        return None
+    if resolved.stat().st_size > _MAX_AUDIO_INLINE_BYTES:
+        return None
+    return mime, resolved
+
+
+def _hydrate_audio_outputs(body: dict, allowed_dir: Path | None, audio_window: int = 2) -> None:
+    if allowed_dir is None:
+        return
+    items = body.get("input")
+    if not isinstance(items, list):
+        return
+    matches: list[tuple[int, list[tuple[int | None, str, Path]]]] = []
+    for idx, item in enumerate(items):
+        if not isinstance(item, dict) or item.get("type") != "function_call_output":
+            continue
+        out = item.get("output")
+        found: list[tuple[int | None, str, Path]] = []
+        if isinstance(out, str):
+            hit = _match_audio_file(out, allowed_dir)
+            if hit:
+                found.append((None, hit[0], hit[1]))
+        elif isinstance(out, list):
+            for pidx, part in enumerate(out):
+                if isinstance(part, dict) and part.get("type") == "input_text" and isinstance(part.get("text"), str):
+                    hit = _match_audio_file(part["text"], allowed_dir)
+                    if hit:
+                        found.append((pidx, hit[0], hit[1]))
+        if found:
+            matches.append((idx, found))
+    if not matches:
+        return
+    keep = {idx for idx, _ in matches[-audio_window:]} if audio_window > 0 else set()
+    for idx, found in matches:
+        item = items[idx]
+        out = item["output"]
+        if idx not in keep:
+            if isinstance(out, str):
+                item["output"] = "[prior audio attachment archived]"
+            else:
+                for pidx, _, _ in found:
+                    out[pidx] = {"type": "input_text", "text": "[prior audio attachment archived]"}
+            continue
+        if isinstance(out, str):
+            _, mime, path = found[0]
+            b64 = base64.b64encode(path.read_bytes()).decode()
+            item["output"] = [{"type": "input_audio", "audio_url": f"data:{mime};base64,{b64}"}]
+        else:
+            for pidx, mime, path in found:
+                b64 = base64.b64encode(path.read_bytes()).decode()
+                out[pidx] = {"type": "input_audio", "audio_url": f"data:{mime};base64,{b64}"}
 
 
 def emit(op, **fields):
@@ -81,6 +152,7 @@ class Runtime:
         self.token = secrets.token_urlsafe()
         self.failures = {}
         self.roles = {}
+        self.tool_output_dir = None
 
     def service(self, index):
         tools = FastMCP(
@@ -110,6 +182,7 @@ class Runtime:
                 self.failures[sid] = msg
                 return Response(msg, status_code=400)
             role = self.roles.get(sid, "participant")
+            _hydrate_audio_outputs(body, self.tool_output_dir)
             started = time.monotonic()
             try:
                 reply = await self.link.call("inference", body=body, session=sid, role=role)
@@ -164,7 +237,7 @@ class Runtime:
             settings=dict(baseURL=urls[0] + "/" + self.token + "/v1", transport="http", encoding="none"),
             models={
                 "participant": dict(
-                    capabilities=dict(tools=True, input=["text", "image"], output=["text"])
+                    capabilities=dict(tools=True, input=["text", "image", "audio"], output=["text"])
                 )
             },
         )
@@ -172,6 +245,7 @@ class Runtime:
             update="disable", providers={"local": provider}, agents=agents, mcp={"servers": servers}
         )
         home = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        self.tool_output_dir = home / ".local" / "share" / "opencode" / "tool-output"
         (home / "opencode.json").write_text(json.dumps(cfg))
         password = secrets.token_urlsafe()
         env = dict(

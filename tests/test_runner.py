@@ -246,3 +246,157 @@ class Capacity(unittest.IsolatedAsyncioTestCase):
             finally:
                 client.close()
                 await asyncio.gather(task, return_exceptions=True)
+
+    def test_hydrate_audio_outputs_inlines_wav_compacts_old_and_blocks_traversal(self):
+        import base64
+        import tempfile
+        from pathlib import Path
+
+        from truman.runtime import _hydrate_audio_outputs
+
+        with tempfile.TemporaryDirectory() as d:
+            out_dir = Path(d) / "tool-output"
+            out_dir.mkdir()
+            secret = Path(d) / "secret.wav"
+            secret.write_bytes(b"SECRET")
+            wavs = []
+            for i in range(3):
+                p = out_dir / f"a{i}.wav"
+                raw = f"RIFF-audio-{i}".encode()
+                p.write_bytes(raw)
+                wavs.append((p, raw))
+
+            body = {
+                "input": [
+                    {
+                        "type": "function_call_output",
+                        "call_id": "c0",
+                        "output": f"[Binary resource content (audio/wav, {len(wavs[0][1])} bytes) saved to {wavs[0][0]}]",
+                    },
+                    {
+                        "type": "function_call_output",
+                        "call_id": "c1",
+                        "output": [
+                            {
+                                "type": "input_text",
+                                "text": f"[Binary resource content (audio/wav, {len(wavs[1][1])} bytes) saved to {wavs[1][0]}]",
+                            },
+                            {"type": "input_text", "text": "keep me"},
+                        ],
+                    },
+                    {
+                        "type": "function_call_output",
+                        "call_id": "c2",
+                        "output": [
+                            {
+                                "type": "input_text",
+                                "text": f"[Binary resource content (audio/wav, {len(wavs[2][1])} bytes) saved to {wavs[2][0]}]",
+                            },
+                            {
+                                "type": "input_text",
+                                "text": f"[Binary resource content (audio/wav, 6 bytes) saved to {secret}]",
+                            },
+                        ],
+                    },
+                ]
+            }
+            _hydrate_audio_outputs(body, out_dir, audio_window=2)
+            self.assertNotIn(str(wavs[0][0]), str(body["input"][0]["output"]))
+            p1 = body["input"][1]["output"]
+            self.assertEqual(p1[0]["type"], "input_audio")
+            self.assertEqual(
+                base64.b64decode(p1[0]["audio_url"].split(",", 1)[1]),
+                wavs[1][1],
+            )
+            self.assertEqual(p1[1]["text"], "keep me")
+            p2 = body["input"][2]["output"]
+            self.assertEqual(p2[0]["type"], "input_audio")
+            self.assertEqual(
+                base64.b64decode(p2[0]["audio_url"].split(",", 1)[1]),
+                wavs[2][1],
+            )
+            self.assertEqual(p2[1]["type"], "input_text")
+
+    async def test_opencode_mcp_audio_reaches_inference_as_input_audio(self):
+        import base64
+        import json
+        import shutil
+        from contextlib import AsyncExitStack
+
+        if not shutil.which("opencode"):
+            self.skipTest("opencode binary not installed on host")
+
+        from mcp.types import AudioContent, TextContent
+        from truman.runtime import Runtime
+
+        wav_bytes = b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x80\x3e\x00\x00\x00\x7d\x00\x00\x02\x00\x10\x00data\x00\x00\x00\x00"
+        wav_b64 = base64.b64encode(wav_bytes).decode()
+
+        class FakeLink:
+            def __init__(self):
+                self.bodies = []
+
+            async def call(self, op, **data):
+                self.bodies.append(data["body"])
+                if len(self.bodies) == 1:
+                    args = json.dumps({"action": {"kind": "watch"}, "intent": "Listen"})
+                    item = {
+                        "id": "fc_1",
+                        "type": "function_call",
+                        "status": "completed",
+                        "call_id": "call_1",
+                        "name": "seat0_use",
+                        "arguments": args,
+                    }
+                    events = [
+                        {"type": "response.created", "response": {"id": "r1", "status": "in_progress", "model": "m", "output": []}},
+                        {"type": "response.output_item.added", "output_index": 0, "item": {**item, "status": "in_progress", "arguments": ""}},
+                        {"type": "response.function_call_arguments.delta", "item_id": "fc_1", "output_index": 0, "delta": args},
+                        {"type": "response.function_call_arguments.done", "item_id": "fc_1", "output_index": 0, "arguments": args},
+                        {"type": "response.output_item.done", "output_index": 0, "item": item},
+                        {"type": "response.completed", "response": {"id": "r1", "status": "completed", "model": "m", "usage": {"total_tokens": 5}, "output": [item]}},
+                    ]
+                else:
+                    msg = {
+                        "id": "m2",
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [{"type": "output_text", "text": "Heard it"}],
+                    }
+                    events = [
+                        {"type": "response.created", "response": {"id": "r2", "status": "in_progress", "model": "m", "output": []}},
+                        {"type": "response.output_item.added", "output_index": 0, "item": {**msg, "status": "in_progress", "content": []}},
+                        {"type": "response.content_part.added", "item_id": "m2", "output_index": 0, "content_index": 0, "part": {"type": "output_text", "text": ""}},
+                        {"type": "response.output_text.delta", "item_id": "m2", "output_index": 0, "content_index": 0, "delta": "Heard it"},
+                        {"type": "response.output_text.done", "item_id": "m2", "output_index": 0, "content_index": 0, "text": "Heard it"},
+                        {"type": "response.content_part.done", "item_id": "m2", "output_index": 0, "content_index": 0, "part": {"type": "output_text", "text": "Heard it"}},
+                        {"type": "response.output_item.done", "output_index": 0, "item": msg},
+                        {"type": "response.completed", "response": {"id": "r2", "status": "completed", "model": "m", "usage": {"total_tokens": 5}, "output": [msg]}},
+                    ]
+                text = "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events)
+                return {"text": text, "inference_ms": 1}
+
+        class FakeSeat:
+            def __init__(self, sid):
+                self.sid = sid
+
+            async def use(self, action, state, intent):
+                return [
+                    AudioContent(type="audio", data=wav_b64, mimeType="audio/wav"),
+                    TextContent(type="text", text="clip ready"),
+                ]
+
+        link = FakeLink()
+        rt = Runtime(link, slots=1, limit=4)
+        async with AsyncExitStack() as stack:
+            await rt.start(stack)
+            sid = await rt.new("seat0")
+            rt.devices[0] = FakeSeat(sid)
+            reply = await rt.prompt(sid, "Use seat0_use.")
+        self.assertEqual(reply, "Heard it")
+        fco = [m for m in link.bodies[1]["input"] if m.get("type") == "function_call_output"]
+        audio_parts = [p for p in fco[0]["output"] if isinstance(p, dict) and p.get("type") == "input_audio"]
+        self.assertEqual(len(audio_parts), 1)
+        self.assertEqual(base64.b64decode(audio_parts[0]["audio_url"].split(",", 1)[1]), wav_bytes)
+
