@@ -1,8 +1,9 @@
 """Container-side iOS device proxy that computes seeded physical inputs and delegates to the host broker."""
 
 import base64
-import random
 import time
+
+from .motor import MotorModel
 
 _EDGE_PRESETS = {
     "scroll-up",
@@ -48,11 +49,9 @@ class IOSDevice:
         if self.accessibility:
             self.instructions += " Accessible navigation: a11y returns the iOS accessibility tree."
         self.seed = config.get("seed", 0)
-        self.rng = random.Random(self.seed)
-        self.sigma = 2.5
-        self.bias = [self.rng.gauss(0, self.sigma / 2) for _ in range(2)]
         self.width = 402
         self.height = 874
+        self.motor = MotorModel(self.seed, self.width, self.height)
         self.scale = 3
         self.target = "simulator"
         self.udid = None
@@ -60,35 +59,11 @@ class IOSDevice:
         self.crashed = False
         self.step = 0
 
-    def _clamp(self, x: float, y: float) -> tuple[int, int]:
-        return (
-            max(1, min(self.width - 1, round(x))),
-            max(1, min(self.height - 1, round(y))),
-        )
-
-    def _aim(self, x: float, y: float) -> tuple[int, int]:
-        return self._clamp(
-            float(x) + self.bias[0] + self.rng.gauss(0, self.sigma),
-            float(y) + self.bias[1] + self.rng.gauss(0, self.sigma),
-        )
-
-    def _arc_points(self, start: tuple[int, int], end: tuple[int, int]) -> list[list[int]]:
-        arc = self.rng.uniform(-10, 10)
-        pts = [[start[0], start[1]]]
-        for step in range(1, 13):
-            u = step / 12
-            t = u * u * (3 - 2 * u)
-            x, y = self._clamp(
-                start[0] + (end[0] - start[0]) * t + arc * t * (1 - t),
-                start[1] + (end[1] - start[1]) * t + arc * t * (1 - t),
-            )
-            pts.append([x, y])
-        return pts
-
     async def __aenter__(self):
         info = await self.call("open", slot=self.slot, ios=self.config.get("ios", {}))
         self.width = int(info["width"])
         self.height = int(info["height"])
+        self.motor.resize(self.width, self.height)
         self.scale = info.get("scale", 3)
         self.target = info.get("target", "simulator")
         self.udid = info.get("udid")
@@ -113,26 +88,26 @@ class IOSDevice:
                 raise ValueError("Duration outside 0–60000 ms")
             return {"op": "wait", "ms": ms}, 0, ms
         if kind == "tap":
-            x, y = self._aim(action["x"], action["y"])
-            delay_ms = round(self.rng.uniform(65, 105))
+            x, y = self.motor.aim(action["x"], action["y"])
+            delay_ms = self.motor.tap_ms()
             return {"op": "touch_hold", "x": x, "y": y, "delay_ms": delay_ms}, delay_ms, 0
         if kind == "hold":
-            x, y = self._aim(action["x"], action["y"])
+            x, y = self.motor.aim(action["x"], action["y"])
             ms = int(action.get("ms", 700))
             if not 50 <= ms <= 10000:
                 raise ValueError("Hold duration must be 50–10000 ms")
-            delay_ms = max(50, min(10000, round(ms * self.rng.uniform(0.94, 1.06))))
+            delay_ms = self.motor.jitter_ms(ms)
             return {"op": "touch_hold", "x": x, "y": y, "delay_ms": delay_ms}, delay_ms, 0
         if kind == "drag":
-            start = self._aim(action["x"], action["y"])
-            end = self._aim(action["to_x"], action["to_y"])
+            start = self.motor.aim(action["x"], action["y"])
+            end = self.motor.aim(action["to_x"], action["to_y"])
             hold_ms = int(action.get("hold_ms", 0))
             dur_ms = int(action.get("ms", 450))
             if not 0 <= hold_ms <= 10000 or not 50 <= dur_ms <= 10000:
                 raise ValueError("Drag hold_ms (0–10000) or ms (50–10000) out of range")
-            actual_dur = max(50, min(10000, round(dur_ms * self.rng.uniform(0.94, 1.06))))
+            actual_dur = self.motor.jitter_ms(dur_ms)
             if hold_ms > 0:
-                actual_hold = max(50, min(10000, round(hold_ms * self.rng.uniform(0.94, 1.06))))
+                actual_hold = self.motor.jitter_ms(hold_ms)
                 return (
                     {
                         "op": "drag_hold",
@@ -146,14 +121,14 @@ class IOSDevice:
                     actual_hold + actual_dur,
                     0,
                 )
-            pts = self._arc_points(start, end)
+            pts = self.motor.arc_points(start, end)
             return {"op": "draw", "points": pts, "duration_ms": actual_dur}, actual_dur, 0
         if kind == "scroll":
-            start = self._aim(action["x"], action["y"])
-            dy = round(int(action.get("dy", 0)) * self.rng.uniform(0.91, 1.09))
-            dx = round(int(action.get("dx", 0)) * self.rng.uniform(0.91, 1.09))
-            end = self._clamp(start[0] - dx, start[1] - dy)
-            dur_ms = round(self.rng.uniform(280, 420))
+            start = self.motor.aim(action["x"], action["y"])
+            dy = self.motor.scroll_delta(action.get("dy", 0))
+            dx = self.motor.scroll_delta(action.get("dx", 0))
+            end = self.motor.clamp(start[0] - dx, start[1] - dy)
+            dur_ms = self.motor.scroll_ms()
             return (
                 {
                     "op": "swipe",
@@ -199,6 +174,7 @@ class IOSDevice:
         if "width" in reply and "height" in reply:
             self.width = int(reply["width"])
             self.height = int(reply["height"])
+            self.motor.resize(self.width, self.height)
         png = base64.b64decode(reply["image"])
         wall_ms = round(1000 * (time.monotonic() - start))
         crashed = bool(reply.get("crashed", False))

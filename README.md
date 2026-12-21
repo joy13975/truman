@@ -185,6 +185,56 @@ truman run garden --participants 4
 | `truman install-skills` | Symlink `skill/` into installed coding agent skill directories. |
 | `truman self-qa` | Run Truman's bounded two-level self-qualification suite (see [`.qa/README.md`](.qa/README.md)). |
 
+## Python library (BYO Executor & BYO Device)
+
+If your application already owns an agent runtime or browser/CUA substrate (for example, an orchestrator running inside cloud containers where Docker-in-Docker is unavailable), import `truman` directly as a pure-Python library (`httpx` only — no Docker, Playwright, or MCP runtime required):
+
+```python
+import asyncio
+from pathlib import Path
+from truman import (
+    Device, DeviceObservation, IsolationAttestation,
+    ResponsesExecutor, make_responses_ask, prepare_scenario, run_study, replay_study,
+)
+
+class MyScopedBrowser(Device):
+    instructions = "Viewport 1280x800. Use tap x y, type text, observe."
+    viewport = (1280, 800)
+    brokered_scope = True  # host enforces origin/auth isolation outside the agent
+
+    async def act(self, command: dict) -> DeviceObservation:
+        ...  # forward perturbed command to your CUA / browser adapter
+
+review = prepare_scenario(
+    {
+        "surface": "custom",
+        "question": "Can a first-time user export the summary without hints?",
+        "situation": "You need a CSV summary of this month's records.",
+        "audience": "Operations analyst comfortable with web apps, new to this tool.",
+    },
+    ask=make_responses_ask(),
+)
+
+executor = ResponsesExecutor()  # or subclass Executor for your own agent runtime
+report = asyncio.run(
+    run_study(
+        review,
+        executor=executor,
+        device_factory=lambda slot, seed: MyScopedBrowser(),
+        participants=2,
+        checker=lambda participant: {"has_csv": bool(participant["downloads"])},
+    )
+)
+# Deterministically replay any recorded session without model inference:
+replay = asyncio.run(
+    replay_study(Path(".truman/runs") / report["id"], device_factory=lambda s, seed: MyScopedBrowser())
+)
+```
+
+- **Isolation contract:** Every `Executor` declares an `IsolationAttestation(fresh_session=..., scoped_tools=..., brokered_scope=...)` (with `brokered_scope` also satisfiable by `Device.brokered_scope = True`). `run_study()` fails loud if any invariant is unattested unless `allow_unisolated=True` is explicitly passed, in which case `report["isolation_disclosures"]` stamps the missing guarantees and strips unaided-discovery claims.
+- **MCP bridge:** For MCP-native BYO executors (such as an external OpenCode room), `async with serve_device_mcp(device_session) as mcp_url:` exposes any `DeviceSession` over Streamable HTTP as a single scoped `use` tool.
+- **Unified reports:** Library runs write the same `.truman/runs/<id>/` layout (`job.json`, `events.jsonl`, `results.json`, `report.json`, screenshots, stage snapshots) and work with `truman report` / `build_report_digest()`.
+
 ## Surfaces, isolation, and limits
 
 | Surface | Isolation | Known limits |

@@ -130,6 +130,14 @@ Use visual interaction for visual discovery. An accessibility snapshot can help 
 
 Browser contexts separate ordinary session state. Treat untrusted programs and incompatible trust boundaries as requiring stronger isolation. If a shared process fails, identify every affected run and preserve partial evidence.
 
+### Pluggable executor and device library
+
+Hosts with their own agent substrate or computer-use driver can import Truman directly as a pure-Python library (`truman.sdk`, `truman.motor`, `truman.prepare`) without running Truman's Docker container:
+
+- **BYO Device (`Device`):** Implements `open()`, `act(command) -> DeviceObservation`, `capture(stage)`, `on_followup(updates)`, and `close()`. `DeviceSession` wraps every device with Truman's seeded `MotorModel`, state-delta enforcement, artifact/screenshot archiving, and freeze-before-interview lifecycle.
+- **BYO Executor (`Executor`):** Implements `run_turn()` (plus optional `open_session()` / `close_session()`). `serve_device_mcp(device_session)` bridges any `DeviceSession` over Streamable HTTP MCP for MCP-native executors, and `ResponsesExecutor` provides a built-in OpenAI-compatible Responses API loop.
+- **Isolation attestation:** Every executor declares `IsolationAttestation(fresh_session, scoped_tools, brokered_scope)` (with `brokered_scope` also satisfiable by `Device.brokered_scope`). `run_study()` rejects unattested runs by default; passing `allow_unisolated=True` records prominent `isolation_disclosures` in the report and strips unaided-discovery and leak-free isolation claims.
+
 ### Physical input and time
 
 Keep the intended target and actual event stream separately. Use inexpensive, seeded variation in pointing bias, endpoint, contact duration, drift, drag path, pauses and scroll distance. Distinguish mouse from touch. A hold must be able to remain stationary, continue into a drag and release. Separate deliberation time from finger-down duration.

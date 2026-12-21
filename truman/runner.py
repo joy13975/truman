@@ -10,6 +10,13 @@ from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from pathlib import Path
 
 from .cli import RUN_LIMITS, SELF_LIMITS, access
+from .sdk import (
+    build_participant_prompt,
+    check_action,
+    format_followup_prompt,
+    format_interview_prompt,
+    state_delta as _state_delta,
+)
 
 
 class Slots:
@@ -32,13 +39,6 @@ class Slots:
             async with self.condition:
                 self.free.extend(seats)
                 self.condition.notify_all()
-
-
-def check_action(action, state, intent, human):
-    if not intent or not action.get("kind"):
-        raise ValueError("Provide intent and action kind")
-    if human and not all(state and state.get(k) for k in ("noticed", "belief", "mood", "goal")):
-        raise ValueError("State requires noticed, belief, mood, goal before action")
 
 
 async def main():
@@ -93,17 +93,6 @@ def populate(root, files, uid):
         p.write_text(data)
         p.chmod(0o755 if name.startswith("bin/") else 0o600)
         os.chown(p, uid, uid)
-
-
-def _state_delta(previous, current, step):
-    if not current:
-        return None
-    changed = {
-        k: current[k]
-        for k in ("noticed", "belief", "mood", "goal")
-        if k in current and (not previous or previous.get(k) != current[k])
-    }
-    return {"step": step, "changed": changed} if changed else None
 
 
 class Session:
@@ -242,14 +231,7 @@ async def experience(runtime, pool, slot, config, family=None, replay=None, role
             stack.callback(browser.remove_listener, "disconnected", disconnected)
         runtime.devices[slot] = session
         stack.callback(runtime.devices.pop, slot)
-        instructions = (
-            """Act as the person described below. Use only ordinary product interfaces. Never inspect implementation files or automation internals. First observe. Update compact state from the preceding observation before every action. Distinguish expectations, prior delays and progress. Include think_ms when considering a screen. Stop when satisfied or when alternatives outweigh continuing. Give a short first impression, result and any remaining uncertainty when done.
-"""
-            + config["model_profile"]
-            if session.human
-            else """You are a developer agent in a disposable project. Complete the assignment using the installed public interface. Use the interactive shell. Report findings, supporting evidence, uncertainty and any friction using the tools. No simulated human state is needed."""
-        )
-        prompt = "\n".join([instructions, device.instructions, config["brief"]])
+        prompt = build_participant_prompt(config, device.instructions)
         emit("start", session=sid, prompt=prompt, slot=slot, seed=seed, role=role)
         if family:
             family.parent = sid
@@ -271,12 +253,9 @@ async def experience(runtime, pool, slot, config, family=None, replay=None, role
             snapshots.append(await capture(len(snapshots)))
             if config.get("followup") and not session.interrupted and replay is None:
                 populate(root, config.get("updates", {}), uid)
-                followup_prompt = config["followup"]
-                if session.human and session.last_state:
-                    followup_prompt = (
-                        f"Prior state: {json.dumps(session.last_state, ensure_ascii=False)}\n"
-                        + followup_prompt
-                    )
+                followup_prompt = format_followup_prompt(
+                    config["followup"], session.last_state, session.human
+                )
                 emit("followup", session=sid, prompt=config["followup"])
                 answers.append(await runtime.prompt(sid, followup_prompt))
                 snapshots.append(await capture(1))
@@ -320,9 +299,7 @@ async def experience(runtime, pool, slot, config, family=None, replay=None, role
         interview = ""
         if config.get("questions") and not session.interrupted and replay is None:
             try:
-                interview = await runtime.prompt(
-                    sid, "The session is over. No further actions. " + " ".join(config["questions"])
-                )
+                interview = await runtime.prompt(sid, format_interview_prompt(config["questions"]))
             except RuntimeError as exc:
                 error = error or str(exc)
         result = dict(

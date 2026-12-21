@@ -261,6 +261,7 @@ def build_report_digest(runs_dir: Path, run_id: str | None = None) -> dict:
     for k in (
         "disclosure",
         "override_disclosure",
+        "isolation_disclosures",
         "id",
         "status",
         "scenario",
