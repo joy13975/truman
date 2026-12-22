@@ -20,16 +20,21 @@ CANNOT_ESTABLISH = [
 
 ANALYST = f"""You read frozen records of simulated people using a product. Each was assigned a need,
 so wanting it is an assumption of the study and never a finding. The finding is what the product did
-for that person in that situation. Compare the record with the product's intent and report:
+for that person in that situation.
+First go through every session and write what that person still went without, or would still go to their
+alternative for, and why. Leave it empty when nothing is. Then compare the records with the product's
+intent and report:
 - broken: something the intent promises failed in front of them.
 - undiscovered: the intent provides it, and they did not find or understand it.
 - beyond: what the intent promises worked for them, and they still did without, worked around it, chose
   their alternative or had no reason to return, because of something the product does not attempt today.
+  A part of the product they never opened changes this only if the intent says it serves that need.
 Rank beyond by how strongly behavior supports it and return at most {MAX_BEYOND}. Return none rather than a
 weak one. A feature somebody asks for is evidence only of the need behind it. Leave out any direction
 that a non-goal rules out. An interrupted session did not choose to stop. Never count votes, rate, or
 predict purchases.
-Return {{"findings":[{{"kind":"beyond|undiscovered|broken",
+Return {{"people":[{{"session":"id","still_without":"..."}}],
+"findings":[{{"kind":"beyond|undiscovered|broken",
 "observation":"past tense, only what the cited people did, met and concluded, with no claim about users in general",
 "unmet_need":"the need left unserved, without naming a feature",
 "direction":"for beyond, one thing worth trying; otherwise empty",
@@ -174,6 +179,9 @@ def analyze(folders, ask):
     )
     if not isinstance(reply, dict) or not isinstance(reply.get("findings"), list):
         raise ValueError("Expected findings from the analyst")
+    still_without = {row["session"]: row["still_without"] for row in reply.get("people") or []}
+    if skipped := set(people) - set(still_without):
+        raise ValueError(f"The analyst skipped {', '.join(sorted(skipped))}")
     findings, rejected = [], []
     for raw in reply["findings"]:
         try:
@@ -197,7 +205,13 @@ def analyze(folders, ask):
             "cannot_establish": CANNOT_ESTABLISH,
             "judged_against": {"intent": intent, "non_goals": non_goals},
             "models": sorted({m for _, r, _ in loaded for m in (r.get("inference") or {}).get("models", [])}),
-            "simulated_users": [{k: v for k, v in p.items() if k not in ("said", "trace")} for p in everyone],
+            "simulated_users": [
+                {
+                    **{k: v for k, v in p.items() if k not in ("said", "trace")},
+                    "still_without": still_without.get(p["session"]),
+                }
+                for p in everyone
+            ],
         },
         "findings": [f for kind in KINDS for f in kept[kind]],
         "beyond_omitted": omitted,

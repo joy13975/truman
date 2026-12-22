@@ -141,6 +141,15 @@ class Study(IsolatedAsyncioTestCase):
             **extra,
         }
 
+    def reply(self, *findings):
+        return {"people": [{"session": s, "still_without": f"gap {s}"} for s in self.sids], "findings": list(findings)}
+
+    async def test_analysis_that_skips_a_person_is_refused(self):
+        partial = self.reply(self.finding())
+        partial["people"].pop()
+        with self.assertRaisesRegex(ValueError, self.sids[1]):
+            analyze_feedback([self.out], scripted(partial)[0])
+
     async def test_each_person_pursues_their_own_need_returns_later_and_never_hears_the_study(self):
         for sid, mine, other in zip(self.sids, (SHARE, TAX), (TAX, SHARE), strict=True):
             first, later, interview = self.person.prompts[sid]
@@ -153,7 +162,7 @@ class Study(IsolatedAsyncioTestCase):
             self.assertNotEqual(later, interview)
 
     async def test_every_finding_carries_the_person_and_scenario_it_came_from(self):
-        ask, prompts = scripted({"findings": [self.finding("broken"), self.finding()]})
+        ask, prompts = scripted(self.reply(self.finding("broken"), self.finding()))
         result = analyze_feedback([self.out], ask)
         self.assertIn(INTENT, prompts[0])
         self.assertEqual([f["kind"] for f in result["findings"]], ["beyond", "broken"])
@@ -163,8 +172,8 @@ class Study(IsolatedAsyncioTestCase):
             self.assertNotIn(TAX["need"], finding["statement"])
             self.assertTrue(finding["seen_in"].startswith("1 of 2"))
         self.assertEqual(
-            [(u["session"], u["need"]) for u in result["qualification"]["simulated_users"]],
-            [(self.sids[0], SHARE["need"]), (self.sids[1], TAX["need"])],
+            [(u["session"], u["need"], u["still_without"]) for u in result["qualification"]["simulated_users"]],
+            [(sid, n["need"], f"gap {sid}") for sid, n in zip(self.sids, (SHARE, TAX), strict=True)],
         )
 
     async def test_unsupported_claims_are_rejected_in_the_open_and_beyond_is_capped(self):
@@ -175,7 +184,7 @@ class Study(IsolatedAsyncioTestCase):
             [{"session": sid, "step": 99}],
             [{"session": "ses_other", "step": 1}],
         ]
-        ask, _ = scripted({"findings": [self.finding(evidence=e) for e in unsupported] + [self.finding()] * 7})
+        ask, _ = scripted(self.reply(*(self.finding(evidence=e) for e in unsupported), *[self.finding()] * 7))
         result = analyze_feedback([self.out], ask)
         self.assertEqual([r["claim"]["evidence"] for r in result["rejected"]], unsupported)
         self.assertEqual((len(result["findings"]), result["beyond_omitted"]), (5, 2))
