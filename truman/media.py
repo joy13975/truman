@@ -366,23 +366,25 @@ def _measured(clip: MediaClip) -> MediaClip:
             return replace(clip, duration_ms=_duration_ms(Path(f.name)))
 
 
+FRAME_SCALE = "scale='min(960,iw)':-2"
+
+
 def extract_frames(
     video_path: Path,
     *,
     fps: float = 10.0,
     start_ms: int | None = None,
     end_ms: int | None = None,
-    max_width: int = 960,
 ) -> list[FrameSample]:
     """Return the screen at each tick of the recording's clock inside a range, stamped with that tick.
 
-    A last screen that appears after the final tick is returned too, stamped with the moment it appears.
+    Ticks are a whole number of milliseconds apart, so a stamp is the exact moment that was read. A last screen that appears after the final tick is returned too, stamped with the moment it appears.
     """
     if fps <= 0:
         raise ValueError("fps must be > 0")
     cut = f"start={_seconds(start_ms or 0)}" + (f":end={_seconds(end_ms)}" if end_ms is not None else "")
     # Rounding up holds each frame until the next one starts, so no tick shows a frame from after it.
-    vf = f"fps={fps}:round=up,settb=1/1000,trim={cut},scale='min({max_width},iw)':-2"
+    vf = f"fps=1000/{max(1, round(1000 / fps))}:round=up,settb=1/1000,trim={cut},{FRAME_SCALE}"
     with tempfile.TemporaryDirectory() as tmp:
         named_by_ms = ["-fps_mode", "passthrough", "-enc_time_base", "1:1000", "-frame_pts", "1", f"{tmp}/%d.png"]
         res = _ffmpeg(video_path, "-vf", vf, *named_by_ms)
@@ -407,7 +409,7 @@ def extract_frame_at(video_path: Path, at_ms: int) -> FrameSample:
     starts, _ = _decode(video_path, "-an")
     shown = max((start for start in starts if start <= at_ms), default=starts[0])
     cut = ["-ss", f"{float(shown) / 1000:.6f}", "-frames:v", "1"]
-    res = _ffmpeg(video_path, *cut, "-f", "image2pipe", "-vcodec", "png", "pipe:1")
+    res = _ffmpeg(video_path, *cut, "-vf", FRAME_SCALE, "-f", "image2pipe", "-vcodec", "png", "pipe:1")
     if res.returncode != 0 or not res.stdout:
         raise MediaError(f"ffmpeg single-frame scrub failed at {at_ms}ms: {res.stderr.decode(errors='replace')}")
     return FrameSample(timestamp_ms=math.ceil(shown), image=res.stdout)

@@ -1,3 +1,4 @@
+import itertools
 import shutil
 import subprocess
 import tempfile
@@ -13,6 +14,7 @@ from truman.media import (
     MediaClip,
     deliver,
     extract_audio,
+    extract_frame_at,
     extract_frames,
     render_storyboard,
     sample_frames,
@@ -180,20 +182,27 @@ class MediaSamplingTest(unittest.TestCase):
         if not shutil.which("ffmpeg"):
             self.skipTest("ffmpeg not installed")
         with tempfile.TemporaryDirectory() as tmp:
-            for first_blue in range(50, 60):
-                mp4 = Path(tmp) / f"{first_blue}.mp4"
+            for first_blue, suffix in itertools.product(range(50, 60), ("mp4", "webm")):
+                clip = Path(tmp) / f"{first_blue}.{suffix}"
                 source = (
-                    f"color=red:s=64x64:r=30:d=2[r];color=blue:s=64x64:r=30:d=2[b];"
+                    f"color=red:s=1920x64:r=30:d=2[r];color=blue:s=1920x64:r=30:d=2[b];"
                     f"[r][b]overlay=enable='gte(n,{first_blue})',select='eq(n,0)+eq(n,{first_blue})'"
                 )
                 make = ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", source, "-fps_mode", "vfr"]
-                subprocess.run([*make, "-pix_fmt", "yuv420p", str(mp4)], check=True)
-                frames = extract_frames(mp4)
-                with Image.open(BytesIO(frames[-1].image)) as im:
-                    red, _, blue = im.convert("RGB").getpixel((0, 0))
-                self.assertGreater(blue, red, first_blue)
-                self.assertGreaterEqual(frames[-1].timestamp_ms, 1000 * first_blue / 30)
-                self.assertEqual(frames, sorted(frames, key=lambda f: f.timestamp_ms))
+                subprocess.run([*make, "-pix_fmt", "yuv420p", str(clip)], check=True)
+                appears = 1000 * first_blue / 30
+                for fps in (10, 15, 30, 60):
+                    with self.subTest(first_blue=first_blue, suffix=suffix, fps=fps):
+                        frames = [*extract_frames(clip, fps=fps), extract_frame_at(clip, 9000)]
+                        screens = []
+                        for frame in frames:
+                            with Image.open(BytesIO(frame.image)) as im:
+                                red, _, blue = im.convert("RGB").getpixel((0, 0))
+                                screens.append((frame.timestamp_ms, blue > red, im.width))
+                        self.assertTrue(screens[-2][1])
+                        # Matroska stores a frame's time to the nearest millisecond.
+                        self.assertFalse([s for s in screens if abs(s[0] - appears) > 1 and s[1] != (s[0] > appears)])
+                        self.assertEqual({width for *_, width in screens}, {960})
 
     def test_a_recording_without_a_stated_duration_is_measured(self):
         if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
