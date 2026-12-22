@@ -16,7 +16,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 
-from .ios_device import _BUTTONS, _COORD_GESTURES, _EDGE_PRESETS, _check_single_line_text
+from .ios_device import _BUTTONS, _COORD_GESTURES, _EDGE_PRESETS, _GESTURE_OPTIONS, _check_single_line_text
 from .motor import finite_float, validate_points
 
 DIAGNOSTIC_REPORTS = Path.home() / "Library" / "Logs" / "DiagnosticReports"
@@ -319,24 +319,6 @@ class _AxeCommand:
     def to_serve_line(self) -> str:
         line = " ".join(shlex.quote(tok) for tok in self.to_argv())
         return _check_single_line_text(line, "axe command")
-
-
-_GESTURE_OPTIONS: tuple[tuple[str, str, bool], ...] = (
-    ("x", "-x", True),
-    ("y", "-y", True),
-    ("x2", "--x2", True),
-    ("y2", "--y2", True),
-    ("end_x", "--end-x", True),
-    ("end_y", "--end-y", True),
-    ("end_x2", "--end-x2", True),
-    ("end_y2", "--end-y2", True),
-    ("radius", "--radius", True),
-    ("scale", "--scale", True),
-    ("degrees", "--degrees", False),
-    ("hold", "--hold", True),
-    ("duration", "--duration", True),
-    ("distance", "--distance", True),
-)
 
 
 def _build_axe_command(cmd: dict) -> _AxeCommand | None:

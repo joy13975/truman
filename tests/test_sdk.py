@@ -564,9 +564,6 @@ class SDKTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cli_results, sdk_results)
 
     async def test_rejected_malformed_actions_never_emit_before_or_satisfy_unaided_discovery(self):
-        # Invariant: a malformed action rejected by _perturb or device validation must not
-        # increment step, mutate last_state/state_history, emit op="before", or allow
-        # build_report_digest to set allows_unaided_discovery=True when zero actions executed.
         class MalformedOnlyExecutor(Executor):
             isolation = IsolationAttestation(fresh_session=True, scoped_tools=True)
 

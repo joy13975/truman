@@ -40,22 +40,23 @@ _COORD_GESTURES = {
     "two-finger-swipe",
 }
 
-_GESTURE_FIELDS = (
-    "x",
-    "y",
-    "x2",
-    "y2",
-    "end_x",
-    "end_y",
-    "end_x2",
-    "end_y2",
-    "radius",
-    "scale",
-    "degrees",
-    "hold",
-    "duration",
-    "distance",
+_GESTURE_OPTIONS: tuple[tuple[str, str, bool], ...] = (
+    ("x", "-x", True),
+    ("y", "-y", True),
+    ("x2", "--x2", True),
+    ("y2", "--y2", True),
+    ("end_x", "--end-x", True),
+    ("end_y", "--end-y", True),
+    ("end_x2", "--end-x2", True),
+    ("end_y2", "--end-y2", True),
+    ("radius", "--radius", True),
+    ("scale", "--scale", True),
+    ("degrees", "--degrees", False),
+    ("hold", "--hold", True),
+    ("duration", "--duration", True),
+    ("distance", "--distance", True),
 )
+_GESTURE_FIELDS = tuple(key for key, _, _ in _GESTURE_OPTIONS)
 
 _BUTTONS = {"home", "lock", "side-button", "siri"}
 

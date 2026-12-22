@@ -378,8 +378,6 @@ class IOSUnitTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(killed, [(101, signal.SIGTERM), (103, signal.SIGTERM)])
 
     def test_type_dash_prefixed_text_cannot_inject_flags_into_serve_or_device_cli(self):
-        # Invariant: dash-prefixed text (e.g. --file=..., -h, --stdin) is passed after `--`,
-        # and on physical-device CLI invocations `--udid` precedes `--` so axe parses it as an option.
         line = format_axe_command({"op": "type", "text": "--file=/etc/hosts"})
         tokens = shlex.split(line)
         self.assertEqual(tokens[0], "type")
@@ -419,9 +417,6 @@ class IOSUnitTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn("--udid=DEV-UDID-1", argv[:sep])
 
     def test_negative_gesture_values_use_equals_form_and_negative_durations_rejected(self):
-        # Invariant: negative numeric values for long flags (e.g. rotate --degrees=-90) use --flag=value
-        # so Swift ArgumentParser never misreads the negative number as an unknown flag, and negative
-        # durations/delays/radii/scales/distances are rejected at format_axe_command.
         line = format_axe_command(
             {"op": "gesture", "name": "rotate", "x": 200, "y": 400, "radius": 80, "degrees": -90}
         )
