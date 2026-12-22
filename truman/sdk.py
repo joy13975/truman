@@ -18,7 +18,7 @@ from typing import Any
 
 import httpx
 
-from .broker import DEFAULT_EFFORT
+from .broker import DEFAULT_EFFORT, inference_headers
 from .cli import RUN_LIMITS
 from .ios_device import (
     DEFAULT_IOS_VIEWPORT,
@@ -28,7 +28,22 @@ from .ios_device import (
     format_ios_observation,
     ios_instructions,
 )
+from .media import (
+    VALID_MODALITIES,
+    FrameSample,
+    MediaClip,
+    MediaError,
+    Recording,
+    deliver,
+    mcp_content,
+    sampling_options,
+    scrub_recording,
+)
 from .motor import WAIT_MS_RANGE, MotorModel, bounded_int
+from .prepare import for_participant
+
+MAX_FILE_BYTES = 8 << 20
+MAX_CLIP_BYTES = 32 << 20
 
 HUMAN_INSTRUCTIONS = (
     "Act as the person described below. Use only ordinary product interfaces. "
@@ -37,6 +52,11 @@ HUMAN_INSTRUCTIONS = (
     "Distinguish expectations, prior delays and progress. Include think_ms when considering a screen. "
     "Stop when satisfied or when alternatives outweigh continuing. "
     "Give a short first impression, result and any remaining uncertainty when done.\n"
+)
+
+NEED_INSTRUCTIONS = (
+    "\nWhat you want in your own life: {need}\nWhat you do about it today: {alternative}\n"
+    "You owe this product nothing. Use it for your own ends, and prefer what you do today whenever that serves you better."
 )
 
 AGENT_INSTRUCTIONS = (
@@ -98,6 +118,10 @@ def build_participant_prompt(review: dict[str, Any], device_instructions: str) -
     instructions = (
         HUMAN_INSTRUCTIONS + review["model_profile"] if human else AGENT_INSTRUCTIONS
     )
+    if review.get("needs") and not review.get("need"):
+        raise ValueError("Choose this participant's need with for_participant(review, index) first")
+    if review.get("need"):
+        instructions += NEED_INSTRUCTIONS.format(need=review["need"], alternative=review["alternative"])
     return "\n".join([instructions, device_instructions, review["brief"]])
 
 
@@ -114,6 +138,10 @@ def format_interview_prompt(questions: list[str]) -> str:
 
 
 class IsolationError(ValueError):
+    pass
+
+
+class ModalityError(ValueError):
     pass
 
 
@@ -159,6 +187,11 @@ class IsolationAttestation:
 class DeviceObservation:
     text: str = ""
     image: bytes | None = None
+    media: list[MediaClip] = field(default_factory=list)
+    video_frames: list[FrameSample] = field(default_factory=list)
+    sampling_strategy: str | None = None
+    sample_max_frames: int = 6
+    sampling_fps: float = 10.0
     width: int | None = None
     height: int | None = None
     crashed: bool = False
@@ -168,10 +201,20 @@ class DeviceObservation:
     meta: dict[str, Any] = field(default_factory=dict)
 
 
+def observation_media(obs: DeviceObservation) -> list[MediaClip]:
+    if obs.media:
+        return list(obs.media)
+    if obs.image:
+        return [MediaClip(kind="image", mime="image/png", data=obs.image, label="screen")]
+    return []
+
+
 class Device(ABC):
     instructions: str = "Interact with the assigned device. Action must include kind."
     viewport: tuple[int, int] | None = None
     brokered_scope: bool = False
+    modalities: frozenset[str] = frozenset({"image"})
+    default_sampling_strategy: str = "even"
 
     async def open(self) -> None:
         return None
@@ -299,6 +342,7 @@ class DeviceSession:
         human: bool,
         out_dir: Path,
         emit: Callable[[dict[str, Any]], None],
+        supported_modalities: frozenset[str] = frozenset({"text", "image"}),
     ):
         self.sid = sid
         self.device = device
@@ -306,6 +350,7 @@ class DeviceSession:
         self.human = human
         self.out_dir = out_dir
         self._emit = emit
+        self.supported_modalities = frozenset(supported_modalities)
         self.step = 0
         self.closed = False
         self.interrupted = False
@@ -313,6 +358,7 @@ class DeviceSession:
         self.last_state: dict[str, str] | None = None
         self.state_history: list[dict[str, Any]] = []
         self.downloads: dict[str, str] = {}
+        self._clips: dict[str, Recording] = {}
         self.lock = asyncio.Lock()
         self.motor = (
             MotorModel(seed, device.viewport[0], device.viewport[1])
@@ -332,14 +378,59 @@ class DeviceSession:
             return dict(action, ms=ms), 0, ms
         return dict(action), 0, 0
 
-    def _save_file(self, rel_path: str, data: bytes) -> None:
-        if len(data) > 8 << 20:
-            raise ValueError(f"File exceeds 8 MiB: {rel_path}")
+    def _save_file(self, rel_path: str, data: bytes, *, max_bytes: int = MAX_FILE_BYTES) -> Path:
+        if len(data) > max_bytes:
+            raise ValueError(f"File exceeds {max_bytes >> 20} MiB: {rel_path}")
         dest = (self.out_dir / rel_path).resolve()
         if not dest.is_relative_to(self.out_dir.resolve()):
             raise ValueError(f"Unsafe artifact path: {rel_path}")
         dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         dest.write_bytes(data)
+        return dest
+
+    def _adapt_observation(
+        self, action: dict[str, Any], obs: DeviceObservation
+    ) -> tuple[DeviceObservation, list[dict[str, Any]], str | None]:
+        archived: dict[bytes, str] = {}
+
+        def archive(clip: MediaClip, stem: str = f"video-{self.step}") -> Path:
+            rel = archived.setdefault(clip.data, f"{self.sid}/{stem}{clip.extension()}")
+            return self._save_file(
+                rel, clip.data, max_bytes=MAX_FILE_BYTES if clip.kind == "image" else MAX_CLIP_BYTES
+            )
+
+        incoming = list(obs.media)
+        if obs.image and all(c.data != obs.image for c in incoming):
+            incoming.append(MediaClip(kind="image", mime="image/png", data=obs.image, label="screen"))
+        strategy, max_frames = sampling_options(
+            action, obs.sampling_strategy or self.device.default_sampling_strategy, obs.sample_max_frames
+        )
+        delivery = deliver(
+            self._clips,
+            incoming,
+            obs.video_frames,
+            strategy=strategy,
+            max_frames=max_frames,
+            modalities=self.supported_modalities,
+            archive=archive,
+            fps=obs.sampling_fps,
+        )
+        if archived:
+            obs.meta["source_video"] = next(iter(archived.values()))
+        screen = delivery.screen
+        media_records: list[dict[str, Any]] = []
+        for idx, clip in enumerate(delivery.clips):
+            archive(clip, f"screen-{self.step}" if clip is screen else f"{clip.kind}-{self.step}-{idx}")
+            media_records.append(clip.record(archived[clip.data]))
+
+        obs.media = list(delivery.clips)
+        obs.meta.update(delivery.meta)
+        obs.text = "\n".join(filter(None, (obs.text, delivery.text)))
+        obs.emulation_limit = "; ".join(filter(None, (obs.emulation_limit, delivery.limit))) or None
+        if screen is None:
+            return obs, media_records, None
+        obs.image = screen.data
+        return obs, media_records, archived[screen.data]
 
     async def use(
         self, action: dict[str, Any], intent: str, state: dict[str, Any] | None = None
@@ -349,7 +440,9 @@ class DeviceSession:
                 return DeviceObservation(text="Device closed. Finish now.")
             check_action(action, state, intent, self.human)
             think_ms = bounded_int(action.get("think_ms", 0), "think_ms", *WAIT_MS_RANGE)
-            delivered, gesture_ms, wait_ms = self._perturb(action)
+            sampling_options(action, self.device.default_sampling_strategy, 1)
+            scrubbing = action["kind"] == "scrub"
+            delivered, gesture_ms, wait_ms = (dict(action), 0, 0) if scrubbing else self._perturb(action)
             self.step += 1
             info = dict(session=self.sid, step=self.step)
             t = time.monotonic()
@@ -369,23 +462,36 @@ class DeviceSession:
                     time=t,
                 )
             )
-            obs = await self.device.act(delivered)
-            if obs.width and obs.height:
-                if self.motor is None:
-                    self.motor = MotorModel(self.seed, obs.width, obs.height)
+            try:
+                if scrubbing:
+                    found = await asyncio.to_thread(
+                        scrub_recording, self._clips, action, modalities=self.supported_modalities
+                    )
+                    obs = DeviceObservation(text=found.text, media=list(found.clips), meta=found.meta)
                 else:
-                    self.motor.resize(obs.width, obs.height)
-            image_rel = None
-            if obs.image:
-                image_rel = f"{self.sid}/screen-{self.step}.png"
-                self._save_file(image_rel, obs.image)
+                    obs = await self.device.act(delivered)
+                wall_ms = round(1000 * (time.monotonic() - t))
+                if obs.width and obs.height:
+                    if self.motor is None:
+                        self.motor = MotorModel(self.seed, obs.width, obs.height)
+                    else:
+                        self.motor.resize(obs.width, obs.height)
+                try:
+                    obs, media_records, image_rel = await asyncio.to_thread(self._adapt_observation, action, obs)
+                except ValueError as exc:
+                    # The action already happened, so the participant cannot be told that it was invalid.
+                    raise MediaError(str(exc)) from exc
+            except MediaError as exc:
+                self.interrupted = True
+                self.stop_reason = "device_fault"
+                self._emit(dict(op="interrupted", **info, reason=str(exc)))
+                raise
             for fname, raw in obs.downloads.items():
                 safe = Path(fname).name
                 if safe != fname or safe.startswith("."):
                     raise ValueError(f"Unsafe download filename: {fname}")
                 self._save_file(f"{self.sid}/downloads/{safe}", raw)
                 self.downloads[safe] = raw.decode("utf-8", errors="replace")
-            wall_ms = round(1000 * (time.monotonic() - t))
             physical = {
                 "intended": action,
                 "delivered": delivered,
@@ -400,16 +506,19 @@ class DeviceSession:
                 physical["clock_distortion"] = obs.clock_distortion
             if obs.emulation_limit:
                 physical["emulation_limit"] = obs.emulation_limit
-            self._emit(
-                dict(
-                    op="after",
-                    **info,
-                    text=obs.text,
-                    image=image_rel,
-                    physical=physical,
-                    elapsed=time.monotonic() - t,
-                )
+            after_event: dict[str, Any] = dict(
+                op="after",
+                **info,
+                text=obs.text,
+                image=image_rel,
+                physical=physical,
+                elapsed=time.monotonic() - t,
             )
+            if media_records:
+                after_event["media"] = media_records
+            if obs.meta:
+                after_event["meta"] = obs.meta
+            self._emit(after_event)
             if obs.crashed:
                 self.interrupted = True
                 self.stop_reason = "app_crash"
@@ -435,10 +544,12 @@ class DeviceSession:
 @asynccontextmanager
 async def serve_device_mcp(session: DeviceSession):
     from mcp.server.fastmcp import FastMCP
-    from mcp.types import ImageContent, TextContent
+    from mcp.types import TextContent
 
     from .runtime import serve
 
+    # MCP has no video content, so a recorded video travels as a storyboard whatever the executor can watch.
+    session.supported_modalities -= {"video"}
     token = secrets.token_urlsafe(24)
     tools = FastMCP(
         "device",
@@ -451,15 +562,7 @@ async def serve_device_mcp(session: DeviceSession):
     async def use(action: dict, intent: str, state: dict | None = None):
         """Take one action on the assigned device."""
         obs = await session.use(action, intent, state)
-        reply: list[Any] = []
-        if obs.image:
-            reply.append(
-                ImageContent(
-                    type="image",
-                    data=base64.b64encode(obs.image).decode(),
-                    mimeType="image/png",
-                )
-            )
+        reply: list[Any] = [mcp_content(clip) for clip in observation_media(obs)]
         if obs.text:
             reply.append(TextContent(type="text", text=obs.text))
         return reply
@@ -470,6 +573,7 @@ async def serve_device_mcp(session: DeviceSession):
 
 class Executor(ABC):
     isolation: IsolationAttestation = IsolationAttestation()
+    supported_modalities: frozenset[str] = frozenset({"text", "image"})
 
     async def open_session(
         self, *, session_id: str, system: str, device: DeviceSession
@@ -530,7 +634,7 @@ def make_responses_ask(
     from .broker import provider
 
     if endpoint is None or api_key is None or model is None:
-        ep, key, mdl, eff = provider(visual=False)
+        ep, key, mdl, eff = provider()
         endpoint = endpoint or ep
         api_key = api_key or key
         model = model or mdl
@@ -543,7 +647,7 @@ def make_responses_ask(
         started = time.monotonic()
         res = httpx.post(
             url,
-            headers={"Authorization": "Bearer " + api_key},
+            headers=inference_headers(api_key, "ses_" + uuid.uuid4().hex[:24]),
             json={
                 "model": model,
                 "store": False,
@@ -584,6 +688,56 @@ def make_responses_ask(
     return ask
 
 
+def _compact_media_history(history: list[dict[str, Any]], media_window: int | None) -> list[dict[str, Any]]:
+    if media_window is None:
+        return history
+    media_indices = [
+        idx
+        for idx, item in enumerate(history)
+        if item.get("type") == "function_call_output"
+        and isinstance(item.get("output"), list)
+        and any(p.get("type") in ("input_image", "input_audio") for p in item["output"])
+    ]
+    keep = set(media_indices[-media_window:]) if media_window > 0 else set()
+    compacted: list[dict[str, Any]] = []
+    for idx, item in enumerate(history):
+        if idx in media_indices and idx not in keep:
+            new_parts = []
+            dropped = 0
+            for part in item["output"]:
+                if part.get("type") in ("input_image", "input_audio"):
+                    dropped += 1
+                else:
+                    new_parts.append(part)
+            new_parts.append(
+                {"type": "input_text", "text": f"[{dropped} prior media attachment(s) archived]"}
+            )
+            compacted.append({**item, "output": new_parts})
+        else:
+            compacted.append(item)
+    return compacted
+
+
+def _check_modalities(executor: Executor, device: Device) -> None:
+    req = frozenset(device.modalities)
+    sup = frozenset(executor.supported_modalities)
+    bad = (req | sup) - VALID_MODALITIES
+    if bad:
+        raise ModalityError(f"Unknown modality name(s): {', '.join(sorted(bad))}")
+    missing: list[str] = []
+    for mod in sorted(req):
+        if mod == "video":
+            if "video" not in sup and "image" not in sup:
+                missing.append("image (for video storyboard adaptation) or video")
+        elif mod not in sup:
+            missing.append(mod)
+    if missing:
+        raise ModalityError(
+            f"Executor lacks required device modality: {', '.join(missing)} "
+            f"(device requires {sorted(req)}, executor supports {sorted(sup)})."
+        )
+
+
 class ResponsesExecutor(Executor):
     def __init__(
         self,
@@ -593,6 +747,8 @@ class ResponsesExecutor(Executor):
         model: str | None = None,
         effort: str | None = None,
         visual: bool = True,
+        supported_modalities: frozenset[str] | set[str] | tuple[str, ...] | None = None,
+        media_window: int | None = 2,
         brokered_scope: bool = False,
         note: str = "Direct OpenAI-compatible Responses API loop (fresh session, single device_use tool)",
     ):
@@ -600,7 +756,20 @@ class ResponsesExecutor(Executor):
         self._api_key = api_key
         self._model = model
         self._effort = effort
-        self._visual = visual
+        self._media_window = media_window
+        mods = (
+            frozenset(supported_modalities)
+            if supported_modalities is not None
+            else (frozenset({"text", "image"}) if visual else frozenset({"text"}))
+        )
+        bad = mods - VALID_MODALITIES
+        if bad:
+            raise ModalityError(f"Unknown modality name(s): {', '.join(sorted(bad))}")
+        if "video" in mods:
+            raise ModalityError(
+                "ResponsesExecutor does not support raw video modality; use image (with storyboard/scrub) and audio."
+            )
+        self.supported_modalities = mods
         self.isolation = IsolationAttestation(
             fresh_session=True,
             scoped_tools=True,
@@ -613,7 +782,10 @@ class ResponsesExecutor(Executor):
             return self._endpoint.rstrip("/"), self._api_key, self._model, self._effort or DEFAULT_EFFORT
         from .broker import provider
 
-        ep, key, mdl, eff = provider(visual=self._visual)
+        ep, key, mdl, eff = provider(
+            modalities=self.supported_modalities - {"text"},
+            model_override=self._model,
+        )
         return (
             (self._endpoint or ep).rstrip("/"),
             self._api_key or key,
@@ -657,17 +829,14 @@ class ResponsesExecutor(Executor):
                 started = time.monotonic()
                 res = await client.post(
                     endpoint + "/responses",
-                    headers={
-                        "Authorization": "Bearer " + key,
-                        "x-opencode-session-id": session_id,
-                    },
+                    headers=inference_headers(key, session_id),
                     json={
                         "model": model,
                         "store": False,
                         "stream": True,
                         "reasoning": {"effort": effort},
                         "instructions": system,
-                        "input": history,
+                        "input": _compact_media_history(history, self._media_window),
                         **({"tools": tools} if tools else {}),
                     },
                 )
@@ -723,14 +892,10 @@ class ResponsesExecutor(Executor):
                             parts: list[dict[str, Any]] = []
                             if obs.text:
                                 parts.append({"type": "input_text", "text": obs.text})
-                            if obs.image:
-                                b64 = base64.b64encode(obs.image).decode()
-                                parts.append(
-                                    {
-                                        "type": "input_image",
-                                        "image_url": f"data:image/png;base64,{b64}",
-                                    }
-                                )
+                            for clip in observation_media(obs):
+                                if clip.kind not in ("image", "audio"):
+                                    raise MediaError(f"ResponsesExecutor cannot transmit a raw {clip.kind} clip")
+                                parts.append({"type": f"input_{clip.kind}", f"{clip.kind}_url": clip.data_url()})
                             result_content = parts or "ok"
                         except ValueError as exc:
                             result_content = f"Invalid action: {exc}"
@@ -777,6 +942,7 @@ async def _run_participant(
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     disclosure = None
     if executor is not None:
+        _check_modalities(executor, device)
         attestation = _combined_attestation(executor, device)
         disclosure = attestation.disclosure()
         if disclosure and not allow_unisolated:
@@ -802,6 +968,11 @@ async def _run_participant(
             human=human,
             out_dir=out_dir,
             emit=emit,
+            supported_modalities=(
+                executor.supported_modalities
+                if executor is not None
+                else frozenset({"text", "image", "audio"})
+            ),
         )
         prompt = build_participant_prompt(review, device.instructions)
         emit(dict(op="start", session=sid, prompt=prompt, slot=slot, seed=seed, role="participant"))
@@ -952,6 +1123,12 @@ async def run_study(
             "Attest all three invariants or pass allow_unisolated=True for a disclosed non-isolated run."
         )
 
+    qualification = None
+    if review.get("mode") == "feedback":
+        from .feedback import qualify
+
+        qualification = qualify(review, scenario, participants)
+
     run_id = uuid.uuid4().hex
     out = Path(out_dir) if out_dir is not None else Path(".truman/runs") / run_id
     out.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -997,7 +1174,7 @@ async def run_study(
             return await _run_participant(
                 slot=idx,
                 seed=chosen_seeds[idx],
-                review=review,
+                review=for_participant(review, idx),
                 executor=executor,
                 device=device,
                 out_dir=out,
@@ -1019,7 +1196,7 @@ async def run_study(
         if task.cancelled():
             results.append(dict(interrupted=True, stop_reason="timeout", answers=[], snapshots=[]))
         elif exc := task.exception():
-            if isinstance(exc, IsolationError):
+            if isinstance(exc, (IsolationError, ModalityError)):
                 raise exc
             results.append(
                 dict(interrupted=True, stop_reason="error", error=str(exc), answers=[], snapshots=[])
@@ -1042,6 +1219,8 @@ async def run_study(
         "timing": _summarize_timing(events),
         "elapsed_s": round(time.monotonic() - started, 3),
     }
+    if qualification:
+        report = {"qualification": qualification, **report}
     if review.get("disclosure"):
         report["disclosure"] = review["disclosure"]
     if review.get("override_disclosure"):
@@ -1110,7 +1289,7 @@ async def replay_study(
     result, _ = await _run_participant(
         slot=0,
         seed=seed,
-        review=review,
+        review=for_participant(review, target["slot"]),
         executor=None,
         device=device,
         out_dir=out,

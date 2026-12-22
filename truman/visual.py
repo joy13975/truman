@@ -3,15 +3,35 @@ import os
 import random
 import re
 import secrets
+import shutil
 import sys
 import tempfile
 import time
+import wave
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime, timedelta, timezone
+from io import BytesIO
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from playwright.async_api import async_playwright
+
+from .media import (
+    Delivery,
+    FrameSample,
+    MediaClip,
+    MediaError,
+    Recording,
+    deliver,
+    sampling_options,
+    scrub_recording,
+)
+
+CHROMIUM = "/usr/bin/chromium"
+MODALITIES = frozenset({"text", "image", "audio"})
+
+# A page drawing WebGL in software can take over 8 s to paint one frame.
+SCREENSHOT_MS = 30000
 
 # Headless Chromium shares its platform clipboard across BrowserContexts.
 _CLIPBOARD = """
@@ -116,6 +136,56 @@ async def _run(env, *args):
         await _stop(p)
 
 
+class SinkRecorder:
+    """Listens to one seat's sink for the whole session.
+
+    PulseAudio takes seconds to start a sink nobody reads, and a page's audio clock stalls with it.
+    """
+
+    RATE = 16000
+    BYTES_PER_MS = RATE * 2 // 1000
+
+    def __init__(self, proc):
+        self.proc = proc
+        self.sound = bytearray()
+        self.recording = False
+        self.arrived = asyncio.Condition()
+
+    async def pump(self):
+        while chunk := await self.proc.stdout.read(4096):
+            async with self.arrived:
+                if self.recording:
+                    self.sound += chunk
+                    self.arrived.notify_all()
+        async with self.arrived:
+            self.arrived.notify_all()
+
+    def start(self):
+        self.sound = bytearray()
+        self.recording = True
+
+    async def take(self, ms, patience=3) -> MediaClip:
+        """Return the first ms of sound since start."""
+        size = ms * self.BYTES_PER_MS
+        try:
+            async with asyncio.timeout(patience), self.arrived:
+                await self.arrived.wait_for(lambda: len(self.sound) >= size or self.proc.stdout.at_eof())
+        except TimeoutError:
+            pass
+        self.recording = False
+        if len(self.sound) < size:
+            await _stop(self.proc)
+            reason = (await self.proc.stderr.read()).decode(errors="replace").strip()
+            raise MediaError(f"Recorded {len(self.sound) // self.BYTES_PER_MS} of {ms} ms of sound. {reason}")
+        out = BytesIO()
+        with wave.open(out, "wb") as wav:
+            wav.setnchannels(1)
+            wav.setsampwidth(2)
+            wav.setframerate(self.RATE)
+            wav.writeframes(self.sound[:size])
+        return MediaClip(kind="audio", mime="audio/wav", data=out.getvalue(), label="audio")
+
+
 class VisualPool:
     def __init__(self):
         self.stack = AsyncExitStack()
@@ -134,7 +204,7 @@ class VisualPool:
             if self.browser is None or not self.browser.is_connected():
                 pw = await self.stack.enter_async_context(async_playwright())
                 self.browser = await pw.chromium.launch(
-                    executable_path="/usr/bin/chromium",
+                    executable_path=CHROMIUM,
                     args=["--mute-audio", "--disable-background-networking"],
                 )
                 self.stack.push_async_callback(self.browser.close)
@@ -157,19 +227,99 @@ class VisualPool:
     async def preflight(self):
         await self._browser(True)
 
+    async def _audio_browser(self, stack: AsyncExitStack, sink_name: str, env: dict):
+        pw = await stack.enter_async_context(async_playwright())
+        browser = await pw.chromium.launch(
+            executable_path=CHROMIUM,
+            ignore_default_args=["--mute-audio"],
+            args=["--disable-background-networking", "--autoplay-policy=no-user-gesture-required"],
+            env={**os.environ, **env, "PULSE_SINK": sink_name},
+        )
+        stack.push_async_callback(browser.close)
+        return browser
+
+    async def _setup_audio_sink(self, stack: AsyncExitStack, slot: int) -> tuple[str, dict, SinkRecorder]:
+        if missing := [tool for tool in ("pulseaudio", "pactl", "parec") if not shutil.which(tool)]:
+            raise RuntimeError(f"Browser audio capture requires {', '.join(missing)} on PATH")
+        sink = f"seat_{slot}"
+        runtime_dir = stack.enter_context(tempfile.TemporaryDirectory(prefix=f"truman-pa-{slot}-"))
+        env = {
+            "XDG_RUNTIME_DIR": runtime_dir,
+            "PULSE_RUNTIME_PATH": runtime_dir,
+            "PULSE_SERVER": f"unix:{runtime_dir}/native",
+        }
+        pa = await asyncio.create_subprocess_exec(
+            "pulseaudio",
+            "--daemonize=no",
+            "--exit-idle-time=-1",
+            "--disallow-exit",
+            "--disable-shm=yes",
+            "--load=module-native-protocol-unix",
+            f"--load=module-null-sink sink_name={sink}",
+            env={**os.environ, **env},
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        stack.push_async_callback(_stop, pa)
+        for _ in range(50):
+            probe = await asyncio.create_subprocess_exec(
+                "pactl",
+                "list",
+                "short",
+                "sinks",
+                env={**os.environ, **env},
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            out, _ = await probe.communicate()
+            if probe.returncode == 0 and sink.encode() in out:
+                break
+            await asyncio.sleep(0.05)
+        else:
+            raise RuntimeError(f"PulseAudio null sink {sink} failed to start")
+        parec = await asyncio.create_subprocess_exec(
+            "parec",
+            f"--device={sink}.monitor",
+            "--format=s16le",
+            f"--rate={SinkRecorder.RATE}",
+            "--channels=1",
+            "--latency-msec=20",
+            "--raw",
+            env={**os.environ, **env},
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stack.push_async_callback(_stop, parec)
+        recorder = SinkRecorder(parec)
+        stack.callback(asyncio.create_task(recorder.pump()).cancel)
+        recorder.start()
+        await recorder.take(1, patience=10)
+        return sink, env, recorder
+
     @asynccontextmanager
     async def open(self, slot: int, root: Path, config: dict):
         async with AsyncExitStack() as stack:
             d = Device(slot, root, config, stack, x11_lock=self.x11_lock)
+            if config.get("audio"):
+                sink, env, d.sound = await self._setup_audio_sink(stack, slot)
             if config["surface"] == "desktop":
                 await d.editor(config.get("file", "notes.txt"))
+            elif config.get("audio"):
+                browser = await self._audio_browser(stack, sink, env)
+                await d.start(browser)
             else:
                 await d.start(await self._browser(d.touch))
             yield d
 
 
 class Device:
-    instructions = 'Screen pixels, origin upper left. Use JSON kind observe, tap x y, hold x y ms, drag x y to_x to_y ms (optional hold_ms before moving), scroll x y dy, key key, type text, wait ms. Optional think_ms is time considering the screen. Fields are separate JSON keys. Desktop opens a file using {"kind":"desktop","file":"name","app":"editor"|"viewer"} (default editor).'
+    instructions = (
+        'Screen pixels, origin upper left. Use JSON kind observe, tap x y, hold x y ms, '
+        'drag x y to_x to_y ms (optional hold_ms before moving), scroll x y dy, key key, '
+        'type text, wait ms, watch ms (optional strategy "change"|"even"|"hybrid", max_frames, fps), '
+        'scrub clip_id (at_ms or start_ms and end_ms). Optional think_ms is time considering the screen. '
+        'Fields are separate JSON keys. Desktop opens a file using {"kind":"desktop","file":"name","app":"editor"|"viewer"} (default editor).'
+    )
 
     def __init__(self, slot, root, config, stack, x11_lock=None):
         self.root = root
@@ -183,8 +333,11 @@ class Device:
         self.context = None
         self.touch = config.get("touch", False)
         self.accessibility = bool(config.get("accessibility", False))
+        self.sound: SinkRecorder | None = None
         self.frozen = False
         self.last_event = {}
+        self.last_media: list[MediaClip] = []
+        self._clips: dict[str, Recording] = {}
         self.seed = config.get("seed", 0)
         self.rng = random.Random(self.seed)
         self.sigma = 2.5 if self.touch else 1
@@ -266,6 +419,8 @@ class Device:
         self.instructions += " Browser also supports back, tab index (zero based), upload file after clicking a file chooser, browser to return from desktop."
         if self.accessibility:
             self.instructions += " Accessible navigation: a11y returns the page accessibility tree."
+        if self.sound:
+            self.instructions += " The page can make sound: watch also returns the sound that plays during it."
         self.url = self.config.get("url", "https://truman.invalid/")
         if "url" in self.config and "_fetch" not in self.config:
             raise ValueError("Live URL needs an approved broker connection")
@@ -294,7 +449,7 @@ class Device:
         self.context.on("page", register)
         self.page = await self.context.new_page()
         self.context.set_default_timeout(8000)
-        self.frozen = "url" not in self.config
+        self.frozen = "url" not in self.config and not self.sound
         if self.frozen:
             epoch = datetime.now(timezone.utc)
             await self.page.clock.install(time=epoch)
@@ -307,7 +462,7 @@ class Device:
         if parts[:2] != urlsplit(self.url)[:2]:
             self.denied.append(parts.netloc)
             await r.abort()
-        elif self.frozen:
+        elif "url" not in self.config:
             site = (self.root / "site").resolve()
             path = (site / unquote(parts.path).lstrip("/")).resolve()
             if path.is_dir():
@@ -405,9 +560,63 @@ class Device:
             if touch:
                 await cdp.detach()
 
+    async def _screenshot(self) -> bytes:
+        if self.env:
+            capture = await asyncio.create_subprocess_exec(
+                sys.executable,
+                "-I",
+                "-c",
+                "from PIL import ImageGrab; import sys; ImageGrab.grab().save(sys.stdout.buffer, 'PNG')",
+                env=self.env,
+                stdout=asyncio.subprocess.PIPE,
+            )
+            try:
+                image, _ = await asyncio.wait_for(capture.communicate(), 4)
+                if capture.returncode:
+                    raise RuntimeError("Screenshot failed")
+                return image
+            finally:
+                await _stop(capture)
+        return await self.page.screenshot(timeout=SCREENSHOT_MS)
+
+    async def _watch(self, action: dict) -> Delivery:
+        duration_ms = int(action.get("ms", 2000))
+        if not 100 <= duration_ms <= 30000:
+            raise ValueError("Watch duration must be 100–30000 ms")
+        fps = float(action.get("fps", 8.0))
+        if not 1.0 <= fps <= 20.0:
+            raise ValueError("Watch fps must be 1–20")
+        strategy, max_frames = sampling_options(action, "change", 6)
+        step_ms = max(25, round(1000.0 / fps))
+
+        frames: list[FrameSample] = []
+        modeled = self.frozen and not self.env
+        elapsed_ms = 0
+        if self.sound:
+            self.sound.start()
+        started = time.monotonic()
+        frames.append(FrameSample(timestamp_ms=0, image=await self._screenshot()))
+        while elapsed_ms < duration_ms:
+            if not modeled:
+                elapsed_ms = round(1000 * (time.monotonic() - started))
+            due = min((elapsed_ms // step_ms + 1) * step_ms, max(duration_ms, elapsed_ms))
+            await self.delay(due - elapsed_ms, "intentional_wait_ms")
+            elapsed_ms = due if modeled else round(1000 * (time.monotonic() - started))
+            frames.append(FrameSample(timestamp_ms=elapsed_ms, image=await self._screenshot()))
+        return await asyncio.to_thread(
+            deliver,
+            self._clips,
+            [await self.sound.take(elapsed_ms)] if self.sound else [],
+            frames,
+            strategy=strategy,
+            max_frames=max_frames,
+            modalities=MODALITIES,
+        )
+
     async def act(self, a):
         start = time.monotonic()
         modeled = self.frozen and not self.env
+        self.last_media = []
         self.last_event = {
             "intended": a,
             "seed": self.seed,
@@ -430,7 +639,12 @@ class Device:
             else:
                 self.last_event["modeled_user_ms"] += think
         a11y_text = None
-        if kind in ("tap", "drag", "hold"):
+        delivery = None
+        if kind == "watch":
+            delivery = await self._watch(a)
+        elif kind == "scrub":
+            delivery = await asyncio.to_thread(scrub_recording, self._clips, a, modalities=MODALITIES)
+        elif kind in ("tap", "drag", "hold"):
             await self.contact(self.points(a))
         elif kind == "desktop":
             await self.editor(a["file"], a.get("app", "editor"))
@@ -501,31 +715,32 @@ class Device:
                 self.chooser = None
             else:
                 raise ValueError("Unsupported browser action")
-        await self.delay(160, "app_response_ms")
+        if delivery is None:
+            await self.delay(160, "app_response_ms")
+            image = await self._screenshot()
+        else:
+            image = delivery.screen.data
+            self.last_media = [c for c in delivery.clips if c is not delivery.screen]
+            self.last_event.update(delivery.meta)
+            if delivery.limit:
+                self.last_event["emulation_limit"] = delivery.limit
         if self.env:
-            capture = await asyncio.create_subprocess_exec(
-                sys.executable,
-                "-I",
-                "-c",
-                "from PIL import ImageGrab; import sys; ImageGrab.grab().save(sys.stdout.buffer, 'PNG')",
-                env=self.env,
-                stdout=asyncio.subprocess.PIPE,
-            )
-            try:
-                image, _ = await asyncio.wait_for(capture.communicate(), 4)
-                if capture.returncode:
-                    raise RuntimeError("Screenshot failed")
-            finally:
-                await _stop(capture)
-            self.last_event["emulation_limit"] = (
-                "Linux Xvfb desktop cannot establish native iOS or macOS behavior"
+            self.last_event["emulation_limit"] = "; ".join(
+                filter(
+                    None,
+                    (
+                        "Linux Xvfb desktop cannot establish native iOS or macOS behavior",
+                        self.last_event.get("emulation_limit"),
+                    ),
+                )
             )
             info = "Desktop 960x640"
         else:
-            image = await self.page.screenshot(timeout=4000)
             info = f"Browser {self.page.viewport_size} tabs={len(self.context.pages)}"
             if a11y_text is not None:
                 info += "\n" + a11y_text
+        if delivery is not None:
+            info += "\n" + delivery.text
         while self.downloads:
             d = self.downloads.pop(0)
             path = self.path(d.suggested_filename)
@@ -543,7 +758,7 @@ class Device:
             None if active_modeled else "Live browser or desktop clock advances during model inference"
         )
         self.last_event["wall_ms"] = wall_ms
-        if not active_modeled:
+        if not active_modeled and delivery is None:
             real_user_wait = self.last_event["intentional_wait_ms"] + (
                 self.last_event["points"][-1][0] if self.last_event.get("points") else 0
             )

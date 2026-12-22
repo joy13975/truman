@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import re
 import secrets
 import socket
 import sys
@@ -13,6 +14,77 @@ import httpx
 import uvicorn
 from mcp.server.fastmcp import FastMCP
 from starlette.responses import Response
+
+from .media import MediaClip, MediaError
+
+_AUDIO_PLACEHOLDER_RE = re.compile(
+    r"^\[Binary resource [^\]]*\((audio/[A-Za-z0-9.+-]+),\s*\d+\s*bytes\) saved to ([^\]]+)\]$"
+)
+_MAX_AUDIO_INLINE_BYTES = 16 << 20
+_ARCHIVED_AUDIO = "[prior audio attachment archived]"
+
+
+def _match_audio_file(text: str, allowed_dir: Path) -> tuple[str, Path] | None:
+    m = _AUDIO_PLACEHOLDER_RE.match(text.strip())
+    if not m:
+        return None
+    mime, raw_path = m.group(1).lower(), m.group(2).strip()
+    resolved = Path(raw_path).resolve()
+    if not resolved.is_relative_to(allowed_dir.resolve()):
+        return None
+    if not resolved.is_file() or resolved.stat().st_size > _MAX_AUDIO_INLINE_BYTES:
+        raise RuntimeError(f"Recorded audio cannot reach the participant: {resolved.name} is missing or too large")
+    return mime, resolved
+
+
+def _audio_part(mime: str, path: Path) -> dict:
+    clip = MediaClip(kind="audio", mime=mime, data=path.read_bytes())
+    return {"type": "input_audio", "audio_url": clip.data_url()}
+
+
+def _hydrate_audio_outputs(body: dict, allowed_dir: Path | None, audio_window: int = 2) -> None:
+    if allowed_dir is None:
+        return
+    items = body.get("input")
+    if not isinstance(items, list):
+        return
+    matches: list[tuple[int, list[tuple[int | None, str, Path]]]] = []
+    for idx, item in enumerate(items):
+        if not isinstance(item, dict) or item.get("type") != "function_call_output":
+            continue
+        out = item.get("output")
+        found: list[tuple[int | None, str, Path]] = []
+        if isinstance(out, str):
+            hit = _match_audio_file(out, allowed_dir)
+            if hit:
+                found.append((None, hit[0], hit[1]))
+        elif isinstance(out, list):
+            for pidx, part in enumerate(out):
+                if isinstance(part, dict) and part.get("type") == "input_text" and isinstance(part.get("text"), str):
+                    hit = _match_audio_file(part["text"], allowed_dir)
+                    if hit:
+                        found.append((pidx, hit[0], hit[1]))
+        if found:
+            matches.append((idx, found))
+    if not matches:
+        return
+    keep = {idx for idx, _ in matches[-audio_window:]} if audio_window > 0 else set()
+    for idx, found in matches:
+        item = items[idx]
+        out = item["output"]
+        if idx not in keep:
+            if isinstance(out, str):
+                item["output"] = _ARCHIVED_AUDIO
+            else:
+                for pidx, _, _ in found:
+                    out[pidx] = {"type": "input_text", "text": _ARCHIVED_AUDIO}
+            continue
+        if isinstance(out, str):
+            _, mime, path = found[0]
+            item["output"] = [_audio_part(mime, path)]
+        else:
+            for pidx, mime, path in found:
+                out[pidx] = _audio_part(mime, path)
 
 
 def emit(op, **fields):
@@ -81,6 +153,7 @@ class Runtime:
         self.token = secrets.token_urlsafe()
         self.failures = {}
         self.roles = {}
+        self.tool_output_dir = None
 
     def service(self, index):
         tools = FastMCP(
@@ -93,7 +166,12 @@ class Runtime:
         @tools.tool()
         async def use(action: dict, intent: str, state: dict | None = None):
             """Take one action. action MUST include kind, e.g. {"kind":"observe"}. State descriptors are strings. Supply the intended result, and for a human, current state with noticed, belief, mood and goal. State values are brief observable descriptors."""
-            return await self.devices[index].use(action, state, intent)
+            device = self.devices[index]
+            try:
+                return await device.use(action, state, intent)
+            except MediaError as exc:
+                self.failures[device.sid] = str(exc)
+                raise
 
         @tools.custom_route("/" + self.token + "/v1/responses", methods=["POST"])
         async def inference(req):
@@ -104,6 +182,8 @@ class Runtime:
                 msg = f"Unexpected device permissions for {sid}"
                 self.failures[sid] = msg
                 return Response(msg, status_code=400)
+            if failure := self.failures.get(sid):
+                return Response(failure, status_code=400)
             self.calls += 1
             if self.calls > self.limit:
                 msg = "inference budget exhausted"
@@ -112,6 +192,7 @@ class Runtime:
             role = self.roles.get(sid, "participant")
             started = time.monotonic()
             try:
+                _hydrate_audio_outputs(body, self.tool_output_dir)
                 reply = await self.link.call("inference", body=body, session=sid, role=role)
             except RuntimeError as exc:
                 self.failures[sid] = str(exc)
@@ -164,7 +245,7 @@ class Runtime:
             settings=dict(baseURL=urls[0] + "/" + self.token + "/v1", transport="http", encoding="none"),
             models={
                 "participant": dict(
-                    capabilities=dict(tools=True, input=["text", "image"], output=["text"])
+                    capabilities=dict(tools=True, input=["text", "image", "audio"], output=["text"])
                 )
             },
         )
@@ -172,6 +253,7 @@ class Runtime:
             update="disable", providers={"local": provider}, agents=agents, mcp={"servers": servers}
         )
         home = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        self.tool_output_dir = home / ".local" / "share" / "opencode" / "tool-output"
         (home / "opencode.json").write_text(json.dumps(cfg))
         password = secrets.token_urlsafe()
         env = dict(

@@ -15,11 +15,19 @@ from pathlib import Path
 
 
 RUN_LIMITS = dict(timeout=420, calls=64, attempts=3)
+FEEDBACK_LIMITS = dict(timeout=1200, calls=96, attempts=3)
 SELF_LIMITS = dict(timeout=1200, calls=200, attempts=2)
+MODES = ("qa", "feedback")
 _LIMIT_FLAGS = (
     ("timeout", "Wall-clock timeout in seconds"),
     ("calls", "Max inference calls for the run chain"),
 )
+
+
+def limits_for(review, participants):
+    if review.get("mode") != "feedback":
+        return dict(RUN_LIMITS)
+    return dict(FEEDBACK_LIMITS, calls=FEEDBACK_LIMITS["calls"] * participants)
 
 
 def access(review):
@@ -32,8 +40,13 @@ def access(review):
             )
         case "browser":
             mode = "same origin only" if review.get("url") else "offline"
-            extra = ", accessibility tree enabled" if review.get("accessibility") else ""
-            return f"browser and desktop apps (editor, viewer), {mode}{extra}"
+            extras = []
+            if review.get("accessibility"):
+                extras.append("accessibility tree enabled")
+            if review.get("audio"):
+                extras.append("isolated audio enabled")
+            suffix = ", " + ", ".join(extras) if extras else ""
+            return f"browser and desktop apps (editor, viewer), {mode}{suffix}"
         case "desktop":
             return "desktop apps (editor, viewer), offline (Linux Xvfb emulation)"
         case "ios":
@@ -64,6 +77,7 @@ def parser():
     prepare.add_argument("--surface", choices=("terminal", "browser", "desktop", "ios"))
     prepare.add_argument("--url", help="Target URL for browser surface")
     prepare.add_argument("--touch", action="store_true", help="Enable touch viewport and touch events")
+    prepare.add_argument("--audio", action="store_true", help="Enable isolated browser audio capture")
     prepare.add_argument("--accessibility", action="store_true", help="Enable accessibility tree snapshot action")
     prepare.add_argument("--file", help="Starting workspace file for desktop surface")
     prepare.add_argument("--app", help="Path to iOS .app bundle for ios surface")
@@ -80,7 +94,18 @@ def parser():
     prepare.add_argument("--question", help="Private investigation, including what you want to find out")
     prepare.add_argument("--situation", help="Draft of the user's ordinary need")
     prepare.add_argument("--audience", help="Intended users, preferences, experience and constraints")
+    prepare.add_argument(
+        "--mode",
+        choices=MODES,
+        help="qa checks intended behavior; feedback looks past it from one simulated person's need (default qa)",
+    )
+    prepare.add_argument("--profile", help="Reuse a saved profile by name")
     prepare.add_argument("--profile-name", help="Save or version the generated human profile under this name")
+    prepare.add_argument("--need", help="Feedback: what this person wants from life, never a product feature")
+    prepare.add_argument("--alternative", help="Feedback: what this person does about that need today")
+    prepare.add_argument("--needs", type=int, dest="need_count", help="Feedback: draft this many different needs")
+    prepare.add_argument("--intent", help="Feedback: what the product promises today (private)")
+    prepare.add_argument("--non-goals", help="Feedback: what the product deliberately leaves out (private)")
     prepare.add_argument("--interview", action="store_true", help="Ask for missing audience details")
     review = scenario(
         "review", "Show the proposed briefing, explanations and access without starting a session."
@@ -120,6 +145,8 @@ def parser():
     models.add_argument("--aa-version", help="Filter to one Artificial Analysis Intelligence Index version")
     rep = commands.add_parser("report", help="Print an agent-ready digest of a completed or interrupted run.")
     rep.add_argument("run_id", nargs="?", help="Run ID (default latest run in .truman/runs)")
+    fb = commands.add_parser("feedback", help="Turn finished feedback runs into qualified hypotheses.")
+    fb.add_argument("run_ids", nargs="+", help="Run IDs to read together")
     commands.add_parser("install-skills", help="Symlink Truman's portable skill into installed agent harnesses.")
     commands.add_parser("self-qa", help="Qualify Truman through a bounded exercise.")
     return app
@@ -242,17 +269,22 @@ def build_report_digest(runs_dir: Path, run_id: str | None = None) -> dict:
     for p in report.get("results", []):
         sid = p.get("id")
         trace = by_session.get(sid, [])
-        screens = []
-        for e in trace:
-            if e.get("op") == "after" and e.get("image"):
-                cand = (folder / e["image"]).resolve()
-                if cand.is_relative_to(folder_resolved) and cand.is_file():
-                    screens.append(str(cand))
-        completed_steps = {
-            e.get("step")
-            for e in trace
-            if e.get("op") == "after"
-        }
+        completed = [e for e in trace if e.get("op") == "after"]
+        completed_steps = {e.get("step") for e in completed}
+
+        def evidence(rel):
+            path = (folder / rel).resolve()
+            return str(path) if path.is_relative_to(folder_resolved) and path.is_file() else None
+
+        screens = [path for e in completed if e.get("image") and (path := evidence(e["image"]))]
+        media = []
+        for e in completed:
+            for item in e.get("media") or []:
+                if item.get("path") and (path := evidence(item["path"])):
+                    media.append(dict(item, path=path))
+            meta = e.get("meta") or {}
+            if meta.get("source_video") and (path := evidence(meta["source_video"])):
+                media.append(dict(kind="video", label="source-video", clip_id=meta.get("clip_id"), path=path))
         actions = [
             {
                 "step": e.get("step"),
@@ -274,6 +306,7 @@ def build_report_digest(runs_dir: Path, run_id: str | None = None) -> dict:
                 "action_count": len(actions),
                 "actions": actions,
                 "screenshots": screens,
+                **({"media": media} if media else {}),
                 "artifacts": sorted(
                     {k for snap in p.get("snapshots", []) for k in snap.keys()} | set((p.get("downloads") or {}).keys())
                 ),
@@ -285,6 +318,7 @@ def build_report_digest(runs_dir: Path, run_id: str | None = None) -> dict:
         "disclosure",
         "override_disclosure",
         "isolation_disclosures",
+        "qualification",
         "id",
         "status",
         "scenario",
@@ -306,6 +340,8 @@ def build_report_digest(runs_dir: Path, run_id: str | None = None) -> dict:
         if k in report:
             digest[k] = report[k]
     if sessions:
+        for session, user in zip(sessions, (report.get("qualification") or {}).get("simulated_users", []), strict=False):
+            session["simulated_user"] = {k: user[k] for k in ("profile", "scenario", "need", "alternative")}
         digest["sessions"] = sessions
     host_override = bool(report.get("disclosure") or report.get("override_disclosure"))
     unisolated = bool(report.get("isolation_disclosures"))
@@ -450,9 +486,12 @@ def _dry_run_view(review, participants=1, slots=4, limits=None):
     for k in (
         "disclosure",
         "override_disclosure",
+        "mode",
         "brief",
         "model_profile",
         "profile_version",
+        "needs",
+        "need_source",
         "rewrites",
         "surface",
         "participant",
@@ -464,11 +503,11 @@ def _dry_run_view(review, participants=1, slots=4, limits=None):
     view.update(
         participants=participants,
         slots=slots,
-        limits=dict(limits or RUN_LIMITS),
+        limits=dict(limits or limits_for(review, participants)),
         access=access(review),
         private={
             k: review[k]
-            for k in ("question", "followup", "questions", "conditions")
+            for k in ("question", "followup", "questions", "conditions", "intent", "non_goals")
             if k in review
         },
     )
@@ -519,13 +558,8 @@ def _chain_usage(runs_dir: Path, run_id: str) -> dict:
     )
 
 
-def reviewed(args, scenario):
-    from truman import broker, prepare
-
-    overlay = Path(".qa") / (name(scenario) + ".json")
-    saved = Path(".truman/reviews") / (scenario + ".json")
-    profiles = Path(".truman/profiles")
-    prep_usage = []
+def _asker(prep_usage):
+    from truman import broker
 
     def ask(prompt):
         prep_out = Path(".truman/preparation") / uuid.uuid4().hex
@@ -539,14 +573,30 @@ def reviewed(args, scenario):
                     prep_usage.append(ev)
         return res
 
+    return ask
+
+
+def reviewed(args, scenario):
+    from truman import prepare
+
+    overlay = Path(".qa") / (name(scenario) + ".json")
+    saved = Path(".truman/reviews") / (scenario + ".json")
+    profiles = Path(".truman/profiles")
+    prep_usage = []
+    ask = _asker(prep_usage)
     if args.command == "prepare":
         print(prepare.PRINCIPLES, file=sys.stderr)
         source = load(overlay) if overlay.exists() else {}
         draft = dict(source)
-        for key in ("surface", "url", "file", "conditions", "participant", "question", "audience", "situation"):
+        for key in (
+            "surface", "url", "file", "conditions", "participant", "question", "audience", "situation",
+            "mode", "profile", "need", "alternative", "need_count", "intent", "non_goals",
+        ):
             if getattr(args, key, None):
                 draft[key] = getattr(args, key)
-        for flag in ("touch", "accessibility"):
+        if getattr(args, "profile", None) and prepare.load_profile(args.profile, profiles) is None:
+            raise ValueError(f"No saved profile named {args.profile} in {profiles}")
+        for flag in ("touch", "audio", "accessibility"):
             if getattr(args, flag, False):
                 draft[flag] = True
 
@@ -559,6 +609,8 @@ def reviewed(args, scenario):
             draft["surface"] = prompt_or_fail("--surface", "Surface (terminal/browser/desktop/ios) ")
         if draft["surface"] not in ("terminal", "browser", "desktop", "ios"):
             raise ValueError("Expected terminal, browser, desktop or ios")
+        if draft.get("audio") and draft["surface"] != "browser":
+            raise ValueError("Sound is captured on the browser surface only. Omit --audio.")
         if draft["surface"] == "browser" and not (draft.get("files") or draft.get("url")):
             draft["url"] = prompt_or_fail("--url", "Target URL ")
         if draft["surface"] == "ios":
@@ -587,7 +639,7 @@ def reviewed(args, scenario):
             if not ios.get("app") and not ios.get("bundle_id"):
                 raise ValueError("iOS surface requires --app PATH or --bundle-id ID")
             draft["ios"] = ios
-        for field in ("question", "situation"):
+        for field in ("question", "situation", *(["intent"] if draft.get("mode") == "feedback" else [])):
             if not draft.get(field):
                 draft[field] = prompt_or_fail(f"--{field}", f"{field.capitalize()} ")
         needs_interview = draft.get("participant", "human") == "human" and (
@@ -599,8 +651,11 @@ def reviewed(args, scenario):
             draft = prepare.interview(draft, force=bool(args.interview))
         review = prepare.prepare(draft, ask, profile_store=profiles)
         if getattr(args, "profile_name", None) and review.get("model_profile"):
+            needs = review.get("needs") or [None]
+            if len(needs) > 1:
+                raise ValueError("A saved profile holds one need. Prepare with --needs 1 to save this person.")
             saved_profile = prepare.save_profile(
-                args.profile_name, review["model_profile"], review.get("audience"), profiles
+                args.profile_name, review["model_profile"], review.get("audience"), profiles, need=needs[0]
             )
             review["profile_version"] = {
                 "name": saved_profile["name"],
@@ -717,7 +772,7 @@ def host(args):
                     **select_candidates(
                         models,
                         benchmarks,
-                        visual=args.visual,
+                        modalities=("image",) if args.visual else (),
                         effort=args.effort,
                         min_score=args.min_score,
                         aa_version=args.aa_version,
@@ -739,6 +794,19 @@ def host(args):
             )
         )
     runs = Path(".truman/runs")
+    if cmd == "feedback":
+        from truman.feedback import analyze
+
+        usage = []
+        result = {
+            **analyze([runs / name(run_id) for run_id in args.run_ids], _asker(usage)),
+            "runs": args.run_ids,
+            "inference": _summarize_usage(usage),
+        }
+        path = Path(".truman/feedback") / (uuid.uuid4().hex + ".json")
+        save(path, result)
+        print(f"Saved {path}", file=sys.stderr, flush=True)
+        return show(result)
     out = runs / uuid.uuid4().hex
     report = dict(id=out.name, status="inconclusive")
     checker = None
@@ -777,7 +845,7 @@ def host(args):
                 od["affected_runs"] = [*prior_runs, out.name] if cmd in ("run", "restart", "replay") else prior_runs
                 prefix["override_disclosure"] = od
             report = {**prefix, **report}
-        effective_limits = dict(RUN_LIMITS)
+        effective_limits = limits_for(review, getattr(args, "participants", 1))
         for flag, _ in _LIMIT_FLAGS:
             val = getattr(args, flag, None)
             if val is not None:
@@ -811,8 +879,21 @@ def host(args):
             raise ValueError("Expected check to be an argv array")
         report.update(
             scenario=scenario,
-            mode="assisted" if disclosure else "targeted" if review.get("conditions") else "exploratory",
+            mode=(
+                "assisted"
+                if disclosure
+                else "feedback"
+                if review.get("mode") == "feedback"
+                else "targeted"
+                if review.get("conditions")
+                else "exploratory"
+            ),
         )
+        if review.get("mode") == "feedback":
+            from truman.feedback import qualify
+
+            first = {k: report[k] for k in ("disclosure", "override_disclosure") if k in report}
+            report = {**first, "qualification": qualify(review, scenario, args.participants), **report}
         run_limits = dict(effective_limits)
         max_cost = getattr(args, "max_cost", None)
         if cmd == "restart":
@@ -870,8 +951,11 @@ def host(args):
             if not actions:
                 raise ValueError("No recorded actions")
             job.update(participants=1, replay=actions)
+            if needs := review.get("needs"):
+                review["needs"] = [needs[participants.index(target) % len(needs)]]
             review["seed"] = target["seed"]
             report.update(mode="replay", session=target["id"])
+            report.pop("qualification", None)
         if disclosure:
             _record_override_run(scenario, out.name)
     report["build"] = build()

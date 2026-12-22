@@ -1,8 +1,24 @@
 """Truman: leak-free black-box QA runtime and pluggable Python library."""
 
 from .cli import build_report_digest
+from .feedback import analyze as analyze_feedback
+from .media import (
+    SAMPLING_STRATEGIES,
+    VALID_MODALITIES,
+    FrameSample,
+    MediaClip,
+    MediaError,
+    SampledFrames,
+    extract_audio,
+    extract_frame_at,
+    extract_frames,
+    probe_video,
+    render_storyboard,
+    sample_frames,
+    scrub_clip,
+)
 from .motor import MotorModel
-from .prepare import challenge, interview, override
+from .prepare import challenge, for_participant, interview, override
 from .prepare import prepare as prepare_scenario
 from .sdk import (
     DEVICE_TOOL_SCHEMA,
@@ -15,12 +31,14 @@ from .sdk import (
     IOSDeviceAdapter,
     IsolationAttestation,
     IsolationError,
+    ModalityError,
     ResponsesExecutor,
     build_participant_prompt,
     check_action,
     format_followup_prompt,
     format_interview_prompt,
     make_responses_ask,
+    observation_media,
     replay_study,
     run_study,
     serve_device_mcp,
@@ -29,29 +47,46 @@ from .sdk import (
 
 __all__ = [
     "DEVICE_TOOL_SCHEMA",
+    "SAMPLING_STRATEGIES",
     "SYSTEM_PROMPT",
+    "VALID_MODALITIES",
     "BudgetExhaustedError",
     "Device",
     "DeviceObservation",
     "DeviceSession",
     "Executor",
+    "FrameSample",
     "IOSDeviceAdapter",
     "IsolationAttestation",
     "IsolationError",
+    "MediaClip",
+    "MediaError",
+    "ModalityError",
     "MotorModel",
     "ResponsesExecutor",
+    "SampledFrames",
+    "analyze_feedback",
     "build_participant_prompt",
     "build_report_digest",
     "challenge",
     "check_action",
+    "extract_audio",
+    "extract_frame_at",
+    "extract_frames",
+    "for_participant",
     "format_followup_prompt",
     "format_interview_prompt",
     "interview",
     "make_responses_ask",
+    "observation_media",
     "override",
     "prepare_scenario",
+    "probe_video",
+    "render_storyboard",
     "replay_study",
     "run_study",
+    "sample_frames",
+    "scrub_clip",
     "serve_device_mcp",
     "state_delta",
 ]

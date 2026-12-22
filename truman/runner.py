@@ -10,6 +10,8 @@ from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from pathlib import Path
 
 from .cli import RUN_LIMITS, SELF_LIMITS, access
+from .media import MediaClip, MediaError, mcp_content
+from .prepare import for_participant
 from .sdk import (
     build_participant_prompt,
     check_action,
@@ -108,7 +110,7 @@ class Session:
         self.closed = False
 
     async def use(self, action, state, intent):
-        from mcp.types import ImageContent, TextContent
+        from mcp.types import TextContent
 
         from .runtime import emit
 
@@ -132,7 +134,13 @@ class Session:
                     await self.device.disconnect()
                 emit("interrupted", **info, reason="Device disconnected externally")
                 return "Device disconnected externally. Stop now."
-            text, png = await self.device.act(action)
+            try:
+                text, png = await self.device.act(action)
+            except MediaError as exc:
+                self.interrupted = True
+                self.stop_reason = "device_fault"
+                emit("interrupted", **info, reason=str(exc))
+                raise
             if names := getattr(self.device, "last_event", {}).get("downloads"):
                 self.downloads.update(snapshot(self.device.root, self.sid, "downloads", names))
             if self.family and self.family.active:
@@ -140,21 +148,28 @@ class Session:
                 text, png = await self.device.act({"kind": "observe"})
             image = None
             reply = []
+            media_records = []
+            for idx, clip in enumerate(getattr(self.device, "last_media", ()) or ()):
+                rel = f"{self.sid}/{clip.kind}-{self.step}-{idx}{clip.extension()}"
+                emit("file", path=rel, data=clip.base64())
+                media_records.append(clip.record(rel))
+                reply.append(mcp_content(clip))
             if png:
+                screen = MediaClip(kind="image", mime="image/png", data=png)
                 image = f"{self.sid}/screen-{self.step}.png"
-                encoded = base64.b64encode(png).decode()
-                emit("file", path=image, data=encoded)
-                reply.append(ImageContent(type="image", data=encoded, mimeType="image/png"))
+                emit("file", path=image, data=screen.base64())
+                reply.append(mcp_content(screen))
             if text:
                 reply.append(TextContent(type="text", text=text))
-            emit(
-                "after",
-                **info,
+            after_kwargs = dict(
                 text=text,
                 image=image,
                 physical=getattr(self.device, "last_event", None),
                 elapsed=time.monotonic() - t,
             )
+            if media_records:
+                after_kwargs["media"] = media_records
+            emit("after", **info, **after_kwargs)
             if getattr(self.device, "crashed", False):
                 self.interrupted = True
                 self.stop_reason = "app_crash"
@@ -370,7 +385,11 @@ async def execute(job, runtime, stack, timeout=None):
                 timed_out=timed_out,
             )
 
-    cases = job["cases"] if job["op"] == "self" else [job["review"]] * job["participants"]
+    cases = (
+        job["cases"]
+        if job["op"] == "self"
+        else [for_participant(job["review"], i) for i in range(job["participants"])]
+    )
     tasks = [asyncio.create_task(run(case)) for case in cases]
     if timeout is None:
         return list(await asyncio.gather(*tasks))

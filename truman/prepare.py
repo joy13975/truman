@@ -10,6 +10,8 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .cli import MODES
+
 PRINCIPLES = """Preserve the user's goal and plausible experience. Keep the research
 question, solution, expected results, privileged details and future requests private.
 Move conditions into setup. Use broad device familiarity, never expertise tailored
@@ -36,6 +38,20 @@ EXAMPLES = {
     "other": "Review whether the rewritten assignment still lets a user pursue the original goal.",
 }
 
+FEEDBACK_QUESTIONS = (
+    "What was this like for you, in your own words?",
+    "Where did it serve what you wanted, and where did you do without, work around it or go elsewhere?",
+    "Compared with what you do today, when would you reach for each?",
+    "What did you expect to be able to do here and stop looking for?",
+    "What made you stop, and what would decide whether you ever open it again?",
+)
+
+RETURN_VISIT = (
+    "A few days have passed. You have some free time again, and the product is exactly as you left it. "
+    "Pick it up again, do what you usually do instead, or do neither, as you really would. "
+    "Stop whenever you want and say what you decided."
+)
+
 
 def interview(config, read=input, force=False):
     if config.get("participant") == "agent" or (config.get("profile") and not force):
@@ -61,13 +77,21 @@ def load_profile(name: str, store: Path) -> dict | None:
     return json.loads(path.read_text())
 
 
-def save_profile(name: str, model_profile: str, audience, store: Path) -> dict:
+def save_profile(name: str, model_profile: str, audience, store: Path, need: dict | None = None) -> dict:
     if not name or Path(name).name != name or name in {".", ".."}:
         raise ValueError("Invalid profile name")
     store.mkdir(mode=0o700, parents=True, exist_ok=True)
     path = store / f"{name}.json"
     prior = json.loads(path.read_text()) if path.is_file() else None
-    if prior and prior.get("model_profile") == model_profile and prior.get("audience") == audience:
+    if prior and bool(prior.get("need")) != bool(need):
+        kinds = ("a feedback profile", "a QA profile") if prior.get("need") else ("a QA profile", "a feedback profile")
+        raise ValueError(f"Profile {name} is {kinds[0]}. Save {kinds[1]} under another name.")
+    if (
+        prior
+        and prior.get("model_profile") == model_profile
+        and prior.get("audience") == audience
+        and prior.get("need") == need
+    ):
         return prior
     version = (prior.get("version", 0) + 1) if prior else 1
     record = {
@@ -76,6 +100,7 @@ def save_profile(name: str, model_profile: str, audience, store: Path) -> dict:
         "created_at": datetime.now(timezone.utc).isoformat(),
         "audience": audience,
         "model_profile": model_profile,
+        **({"need": need} if need else {}),
     }
     path.write_text(json.dumps(record, ensure_ascii=False, indent=2))
     return record
@@ -112,18 +137,91 @@ def _attachments(config):
     return result
 
 
+def _need(value):
+    if not isinstance(value, dict):
+        raise ValueError("Expected a need with its current alternative")
+    return {k: _text(value.get(k), k) for k in ("need", "alternative")}
+
+
+def _draft_needs(config, profile, ask):
+    needs = []
+    for _ in range(config.get("need_count") or 1):
+        needs.append(
+            _need(
+                _request(
+                    ask,
+                    """The person modeled below will meet a product in the situation given.
+Write what they already want from their life around it, and what they do about that today without
+it. Name the moment in an ordinary week, the reason it matters to them and the constraint that
+makes it hard, all following from the model. A wish that anyone could have ("something engaging")
+says nothing. When already_used is not empty, leave those activities behind: choose
+another part of the same person's week, with a different motive and a different constraint, never
+another personality. Never mention the product, a feature, an interface or a
+wish for either. Return {"need":"...","alternative":"..."}.""",
+                    {
+                        "model_profile": profile,
+                        "audience": config.get("audience"),
+                        "situation": config.get("situation"),
+                        "already_used": list(needs),
+                    },
+                )
+            )
+        )
+    return needs
+
+
+def check_feedback(review, participant_fields=()):
+    """Every field a feedback report or analysis reads must be usable before any session is paid for."""
+    for field in ("intent", "surface", *participant_fields):
+        _text(review.get(field), field)
+    if review.get("non_goals") not in (None, ""):
+        _text(review["non_goals"], "non_goals")
+
+
+def _purpose(config, saved):
+    given = {k: config[k] for k in ("need", "alternative") if config.get(k)} or (saved or {}).get("need")
+    mode = config.get("mode") or "qa"
+    if mode not in MODES:
+        raise ValueError(f"Mode must be one of {', '.join(MODES)}")
+    if mode == "qa":
+        if given or config.get("need_count"):
+            owner = f"Profile {saved['name']} is a feedback profile" if (saved or {}).get("need") else "This scenario sets a need"
+            raise ValueError(
+                f"{owner}, and QA has no promised outcome to check a personal need against. "
+                "Use --mode feedback, or prepare the same --audience without a need under a new --profile-name."
+            )
+        return {"mode": mode}
+    if config.get("participant", "human") != "human":
+        raise ValueError("Feedback mode needs a simulated person. Developer-agent participants run in QA mode.")
+    check_feedback(config)
+    if (config.get("need_count") or 1) < 1:
+        raise ValueError("--needs must be at least 1")
+    if given:
+        if config.get("need_count"):
+            raise ValueError("--needs drafts new needs. Omit it when the profile or scenario already has one.")
+        source = "scenario" if config.get("need") else "profile"
+        return {"mode": mode, "needs": [_need(given)], "need_source": source}
+    return {"mode": mode, "need_source": "drafted by Truman"}
+
+
+def for_participant(review, index):
+    needs = review.get("needs")
+    return {**review, **needs[index % len(needs)]} if needs else review
+
+
 def prepare(config, ask, profile_store: Path | None = None):
     participant = config.get("participant", "human")
-    profile_version = None
+    if participant not in ("human", "agent"):
+        raise ValueError("Participant must be human or agent")
+    profile = config.get("profile") if participant == "human" else None
+    saved = load_profile(profile, profile_store) if profile and profile_store is not None else None
+    purpose = _purpose(config, saved)
+    if saved:
+        profile = saved["model_profile"]
+        config = {**config, "audience": config.get("audience") or saved["audience"]}
     if participant == "agent":
         profile = ""
-    elif participant == "human":
-        profile = config.get("profile")
-        if profile and profile_store is not None:
-            saved = load_profile(profile, profile_store)
-            if saved:
-                profile = saved["model_profile"]
-                profile_version = {"name": saved["name"], "version": saved["version"]}
+    else:
         if not profile:
             reply = _request(
                 ask,
@@ -138,11 +236,16 @@ Do not invent prior knowledge.""",
             )
             profile = reply.get("model_profile")
         profile = _text(profile, "model_profile")
-    else:
-        raise ValueError("Participant must be human or agent")
+    if purpose["mode"] == "feedback":
+        if "needs" not in purpose:
+            purpose["needs"] = _draft_needs(config, profile, ask)
+        if not config.get("followup"):
+            purpose["return_visit"] = True
     reviewed = _review(
         {
-            **config,
+            # The censor rewrites needs, so the wording it was given must not stay beside them.
+            **{k: v for k, v in config.items() if k not in ("need", "alternative")},
+            **purpose,
             "participant": participant,
             "model_profile": profile,
             "draft_followup": config.get("followup"),
@@ -150,8 +253,10 @@ Do not invent prior knowledge.""",
         },
         ask,
     )
-    if profile_version:
-        reviewed["profile_version"] = profile_version
+    if purpose.get("return_visit"):
+        reviewed["followup"] = RETURN_VISIT
+    if saved:
+        reviewed["profile_version"] = {"name": saved["name"], "version": saved["version"]}
     return reviewed
 
 
@@ -161,6 +266,7 @@ def _previous(review):
         for k in (
             "brief",
             "model_profile",
+            "needs",
             "rewrites",
             "followup",
             "disclosure",
@@ -171,7 +277,20 @@ def _previous(review):
     }
 
 
+CENSOR_NEEDS = """
+The participant also hears each entry in needs. A need says what this person wants from life and an
+alternative says what they do today. Remove any product feature, design, interface or suspected answer
+from both, using question, intent and non_goals to recognize one. Keep everything about the person's
+life: the moment, the motive and the constraint. What they enjoy or avoid in general is no hint, even
+when the product might offer it, and a need trimmed until it fits anyone tells the study nothing.
+Return the complete "needs" list in the same order, and explain each edit in rewrites.
+"""
+
+
 def _review(config, ask, dispute=None):
+    needs = config.get("needs")
+    if needs:
+        config = {**config, "questions": [q for q in config.get("questions") or [] if q not in FEEDBACK_QUESTIONS]}
     data = {
         k: config[k]
         for k in (
@@ -184,6 +303,9 @@ def _review(config, ask, dispute=None):
             "draft_followup",
             "questions",
             "conditions",
+            "needs",
+            "intent",
+            "non_goals",
         )
         if k in config
     }
@@ -213,7 +335,8 @@ Questions are private until play stops. Start with unprompted impressions, then
 ask about goals and barriers, finally the research interest without coaching.
 Rewrite any suggested questions neutrally. Never reveal the mechanism or test aim.
 Use one of these principle codes for each edit: """
-        + ", ".join(EXAMPLES),
+        + ", ".join(EXAMPLES)
+        + (CENSOR_NEEDS if needs else ""),
         data,
     )
     changes = reply.get("rewrites")
@@ -229,8 +352,14 @@ Use one of these principle codes for each edit: """
         review["followup"] = _text(reply.get("followup"), "followup")
     if config["model_profile"] and reply.get("profile_revision"):
         review["model_profile"] = _text(reply["profile_revision"], "profile_revision")
+    if needs:
+        revised = reply.get("needs")
+        if not isinstance(revised, list) or len(revised) != len(needs):
+            raise ValueError("Expected every need back from the reviewer")
+        review["needs"] = [_need(n) for n in revised]
     if not changes and (
         dispute
+        or review.get("needs") != needs
         or review["brief"] != config.get("situation")
         or review["model_profile"] != config["model_profile"]
         or review.get("followup") != config.get("draft_followup")
@@ -239,7 +368,10 @@ Use one of these principle codes for each edit: """
     questions = reply.get("questions", None if config.get("questions") else [])
     if not isinstance(questions, list):
         raise ValueError("Expected a list of retrospective questions")
-    review["questions"] = [_text(q, "question") for q in questions]
+    review["questions"] = [
+        *(FEEDBACK_QUESTIONS if needs else ()),
+        *(_text(q, "question") for q in questions),
+    ]
     if dispute:
         review["history"] = [*config["history"], dispute]
     return review

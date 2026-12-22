@@ -47,7 +47,8 @@ Only send synthetic data to test runs.
 | Agent workflow & CLI usage | [`skill/SKILL.md`](skill/SKILL.md) and `truman --help` ([`truman/cli.py`](truman/cli.py)) |
 | Provider endpoint & config resolution | [`truman/broker.py`](truman/broker.py) |
 | Blind profile author, censor, challenges & overrides | [`truman/prepare.py`](truman/prepare.py) |
-| Pure-Python BYO Executor / BYO Device library & isolation contract | [`truman/__init__.py`](truman/__init__.py) and [`truman/sdk.py`](truman/sdk.py) |
+| Feedback mode, looking beyond intended behavior | [`docs/spec.md`](docs/spec.md#feedback-mode) and [`truman/feedback.py`](truman/feedback.py) |
+| Pure-Python BYO Executor / BYO Device library, sensory modalities & video scrubbing | [`truman/__init__.py`](truman/__init__.py), [`truman/sdk.py`](truman/sdk.py), and [`truman/media.py`](truman/media.py) |
 | Native iOS host preflight & Simulator/device broker | [`truman/ios_broker.py`](truman/ios_broker.py) |
 | Product specification, surfaces, timing & known limits | [`docs/spec.md`](docs/spec.md) |
 | Bounded self-qualification (`truman self-qa`) | [`.qa/README.md`](.qa/README.md) |

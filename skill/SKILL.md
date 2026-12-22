@@ -1,6 +1,6 @@
 ---
 name: truman
-description: Run black-box, leak-free QA on disposable software through the installed truman CLI and return an evidence-backed report directly to the user. Use whenever asked to QA, usability-test, or verify user discovery on a repo or feature without teaching a simulated user the answer.
+description: Run black-box, leak-free QA or simulated user feedback on disposable software through the installed truman CLI and return an evidence-backed report directly to the user. Use whenever asked to QA, usability-test, or verify user discovery on a repo or feature without teaching a simulated user the answer, or to learn how a product could improve beyond what it does today.
 ---
 
 Use the installed `truman` CLI (`truman --help`) or Python SDK (`truman.run_study` / `truman.replay_study` with `IOSDeviceAdapter` / `Device`) to run isolated black-box QA and report findings directly in your reply. You own setup, review, execution, teardown, and reporting — never tell the human to run `truman` or open `.truman/` files.
@@ -56,3 +56,29 @@ Present the verdict in your response:
 - Separate difficulties using Truman from defects or friction in the subject product.
 - Distinguish unaided discovery (`provenance.allows_unaided_discovery: true`) from assisted runs (`HOST OVERRIDE`), replays, interruptions, and unvisited paths. Never claim human prevalence from simulated sessions.
 - Note environment limits when relevant (e.g., single-origin HTTP browser broker, Linux Xvfb desktop emulation, Simulator haptics/120Hz limits, uncalibrated motor model).
+
+## 5. Feedback mode: improve the product beyond what it does today
+
+QA (`--mode qa`, the default) checks that intended features work and the baseline experience holds. Feedback (`--mode feedback`) watches a person with a need of their own meet the product, and looks for what it does not attempt yet. Run QA first, or start from a build without known defects, so defects do not drown the feedback.
+
+```sh
+truman prepare <name> --mode feedback --profile <saved-profile> \
+  --surface browser --url http://127.0.0.1:<port>/ \
+  --question "<private research interest>" --situation "<ordinary reason to open it>" \
+  --intent "<what the product promises today>" --non-goals "<what it deliberately leaves out>" \
+  [--needs <N>]
+truman review <name> --participants <N>
+truman run <name> --participants <N>
+truman feedback <RUN_ID> [<RUN_ID> ...]
+```
+
+- Any QA profile works here. Truman drafts a need and what the person does about it today, and shows both in `truman review`; the saved profile does not change. `--needs N` drafts N different needs for the same person and gives one to each participant.
+- To define a feedback profile, pass `--audience`, `--need` and `--alternative` with `--profile-name`. QA refuses such a profile, because a personal need has no promised outcome to check.
+- A need is about the person's life ("wants to do less reading while playing"), never a feature ("wants voice control"). If you already suspect the answer, put it in `--question`, not in the need.
+- `truman feedback` reads finished runs together. It returns `beyond` items plus `undiscovered` and `broken` ones, which belong in a QA run.
+
+Report feedback as what one modelled person did in one situation, never as a fact about the product or its users:
+- Open with `qualification.notice` and the run's `provenance.citation`, then name the profile, scenario, assigned need and `need_source`.
+- Keep each `statement` attached to its simulated user and scenario. Never shorten it to "users want" or "the product lacks".
+- Give `seen_in` as a count of simulated sessions, never as a share of users. Include `would_be_wrong_if` and any `rejected` or omitted items.
+- Present `direction_to_test` as an experiment. Ask before filing issues or building from it.

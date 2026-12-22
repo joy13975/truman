@@ -12,6 +12,8 @@ Truman provides those capabilities once. The developer specifies the question. E
 | Host developer agent | Convert a change or product question into focused QA without writing a walkthrough or a persona prompt. |
 | Repository maintainer | Reuse profiles, realistic starting conditions and outcome checks without maintaining a harness. |
 
+Truman runs in one of two modes, chosen per run. QA asks whether intended features work and the baseline experience is functional. [Feedback](#feedback-mode) looks for ways to improve the product beyond its current functionality and intended experience.
+
 Subject repositories own their unit tests and fixes. Truman exercises running software. Simulated behavior generates usability hypotheses. It cannot establish the prevalence of a behavior among humans. A scripted reproduction can prove a mechanism works, never that someone discovered it.
 
 ## Who knows what
@@ -113,6 +115,21 @@ The host may challenge a change with evidence, receive a reasoned revision, acce
 
 Interrupting a run freezes its evidence. Restart with a new participant and reset state, linked to the previous attempt. Never erase a failed attempt. Assistance ends the unaided portion immediately. An override can expose the solution for an assisted test. It cannot change access permissions, conceal intervention or turn assisted evidence into unaided discovery.
 
+## Feedback mode
+
+A saved profile describes a person and the mode belongs to the run, so any QA profile can give feedback. Feedback adds two things to the person: a need from their own life and what they do about it today. Truman drafts both from the profile without seeing the research question or product intent, one at a time so that each differs from the last, and shows them for review. A profile saved with a need is a feedback profile. QA refuses it, because nothing was promised that a personal need could be checked against.
+
+| Rule | Reason |
+| --- | --- |
+| The censor reviews every need. | "Wants voice control" plants an answer that would come back as a discovery. |
+| Each run has one mode and fresh participants. | Someone sent to finish a QA task has already been steered. |
+| The participant is never told that feedback is wanted. They return once, days later in their own time, and may decline. | What people do shows more than what they suggest, and declining to return is evidence. |
+| Interviews ask about needs, workarounds and reasons to leave, after the record is frozen. | Feature requests, ratings and promises to buy from a simulated person carry no information. |
+| A separate analyst holds the intent and non-goals and sorts findings into *broken*, *undiscovered* and *beyond*. | The first two belong to QA. |
+| Truman checks every citation. A finding needs a recorded step from every session it cites, and each quote must appear in what that person said. | Words alone may only repeat the assigned need. |
+
+**Feedback is never objective.** Truman, not the analyst, attaches the simulated user, assigned need and scenario to every statement, and the report opens with what it cannot establish: what real users want, how common a need is, and whether a direction would help. Each *beyond* item names what real users would do that shows it is wrong.
+
 ## Runtime
 
 One portable skill and CLI serve every caller. OpenCode owns participant inference and conversation history. A warm, isolated Linux container hosts one OpenCode server, separate conversations with individually scoped tools, a scheduler and a device broker. Start with four concurrent participants and queue excess work. Reclaim per-run resources on success, failure, cancellation and disconnect.
@@ -137,6 +154,7 @@ Hosts with their own agent substrate or computer-use driver can import Truman di
 - **BYO Device (`Device`):** Implements `open()`, `act(command) -> DeviceObservation`, `capture(stage)`, `on_followup(updates)`, and `close()`. `DeviceSession` wraps every device with Truman's seeded `MotorModel`, state-delta enforcement, artifact/screenshot archiving, and freeze-before-interview lifecycle. Native iOS library callers use `IOSDeviceAdapter(Device)` rather than the private host broker so every iOS action stays inside `DeviceSession` and `IsolationAttestation`.
 - **BYO Executor (`Executor`):** Implements `run_turn()` (plus optional `open_session()` / `close_session()`). `serve_device_mcp(device_session)` bridges any `DeviceSession` over Streamable HTTP MCP for MCP-native executors, and `ResponsesExecutor` provides a built-in OpenAI-compatible Responses API loop.
 - **Isolation attestation:** Every executor declares `IsolationAttestation(fresh_session, scoped_tools, brokered_scope)` (with `brokered_scope` also satisfiable by `Device.brokered_scope`). `run_study()` rejects unattested runs by default; passing `allow_unisolated=True` records prominent `isolation_disclosures` in the report and strips unaided-discovery and leak-free isolation claims.
+- **Sensory contract:** Devices declare the modalities they need and executors the ones they support. `run_study()` refuses a mismatch before opening any device. An executor needs no video support: Truman adapts recorded video to images, discloses the sampling and lets the participant look closer at any moment. A recording that cannot be delivered stops the session. [`truman/media.py`](../truman/media.py) and [`truman/sdk.py`](../truman/sdk.py) define the details.
 
 ### Physical input and time
 

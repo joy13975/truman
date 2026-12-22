@@ -102,11 +102,11 @@ sys.exit("root failure")""",
             {"slug": "text-only", "score": 40, "cost": 0.8, "effort": "medium", "aa_version": "v4"},
             {"slug": "max-only", "score": 55, "cost": 0.9, "effort": "max", "aa_version": "v4"},
         ]
-        picked = select_candidates(models, benchmarks, visual=True)
+        picked = select_candidates(models, benchmarks, modalities={"image"})
         self.assertEqual([m["slug"] for m in picked["frontier"]], ["frontier-low", "frontier-high"])
         mixed = [*benchmarks, {"slug": "frontier-low", "score": 36, "cost": 1.0, "effort": "medium", "aa_version": "v5"}]
         with self.assertRaises(ValueError):
-            select_candidates(models, mixed, visual=True)
+            select_candidates(models, mixed, modalities={"image"})
 
     def test_custom_endpoint_validates_live_capabilities_when_models_route_exists(self):
         import os
@@ -119,13 +119,25 @@ sys.exit("root failure")""",
                 "input_modalities": ["text"],
                 "supports_tools": True,
                 "supported_reasoning_levels": [{"effort": "medium"}],
-            }
+            },
+            {
+                "id": "custom-av",
+                "input_modalities": ["text", "image", "audio"],
+                "supports_tools": True,
+                "supported_reasoning_levels": [{"effort": "medium"}],
+            },
         ]
         env = {"TRUMAN_ENDPOINT": "https://api.example/v1", "TRUMAN_KEY": "k", "TRUMAN_MODEL": "custom-text"}
         with patch.dict(os.environ, env, clear=False), patch("truman.broker.fetch_models", return_value=models):
-            self.assertEqual(provider(visual=False)[2], "custom-text")
+            self.assertEqual(provider()[2], "custom-text")
             with self.assertRaises(ValueError):
-                provider(visual=True)
+                provider(modalities={"image"})
+            with self.assertRaises(ValueError):
+                provider(modalities=("image", "audio"))
+            self.assertEqual(
+                provider(modalities=("image", "audio"), model_override="custom-av")[2],
+                "custom-av",
+            )
 
     def test_provider_reads_config_file_and_fails_loud_when_unconfigured(self):
         import json
@@ -157,14 +169,16 @@ sys.exit("root failure")""",
             ):
                 self.assertEqual(provider(), ("https://api.example/v1", "k-file", "cfg-model", "high"))
 
-    def test_max_cost_stops_subsequent_inference_requests_mid_run(self):
+    def test_max_cost_stops_later_inference_and_the_report_survives_the_refusal(self):
         import subprocess
+        from contextlib import redirect_stdout
+        from io import StringIO
         import sys
         import tempfile
         from pathlib import Path
         from unittest.mock import patch
         import httpx
-        from truman.broker import invoke
+        from truman.cli import execute
 
         popen = subprocess.Popen
         calls = 0
@@ -200,7 +214,10 @@ print(json.dumps({"op": "result", "value": [r1, r2]}), flush=True)
             patch("truman.broker.subprocess.Popen", process),
             patch("truman.broker.httpx.post", fake_post),
         ):
-            r1, r2 = invoke(dict(op="run", max_cost=0.5), Path(folder))
+            report = {}
+            with redirect_stdout(StringIO()):
+                execute(dict(op="run", max_cost=0.5), Path(folder), report, None)
+            r1, r2 = report["results"]
         self.assertEqual(calls, 1)
         self.assertIn("value", r1)
         self.assertIn("cost budget exhausted", r2["error"])
