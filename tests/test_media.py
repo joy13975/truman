@@ -133,11 +133,45 @@ class MediaSamplingTest(unittest.TestCase):
             self.assertGreater(len(audio.data), 1000)
             self.assertAlmostEqual(extract_audio(mp4, start_ms=1500, end_ms=9000).duration_ms, 500, delta=100)
 
-            range_clips, range_meta = scrub_clip(
-                video_path=mp4, start_ms=500, end_ms=1500, strategy="even", max_frames=3, include_audio=True
-            )
-            self.assertEqual(len(range_meta["timestamps_ms"]), 3)
-            self.assertEqual([c.kind for c in range_clips], ["image", "image", "audio"])
+            unindexed = Path(tmp) / "clip.ts"
+            subprocess.run(["ffmpeg", "-v", "error", "-i", str(mp4), "-c", "copy", str(unindexed)], check=True)
+            for path in (mp4, unindexed):
+                with self.subTest(path.suffix):
+                    range_clips, range_meta = scrub_clip(
+                        video_path=path, start_ms=500, end_ms=1500, strategy="even", max_frames=3, include_audio=True
+                    )
+                    self.assertEqual(len(range_meta["timestamps_ms"]), 3)
+                    self.assertEqual([c.kind for c in range_clips], ["image", "image", "audio"])
+                    with self.assertRaises(ValueError):
+                        scrub_clip(video_path=path, start_ms=10**6, end_ms=10**7, include_audio=True)
+
+    def test_a_frame_read_from_a_recording_was_on_screen_at_the_time_it_is_stamped_with(self):
+        if not shutil.which("ffmpeg"):
+            self.skipTest("ffmpeg not installed")
+        still_red_until_blue_at_5s = (
+            "color=red:s=64x64:r=10:d=5.2[r];color=blue:s=64x64:r=10:d=5.2[b];"
+            "[r][b]overlay=enable='gte(t,5)',select='lt(n,2)+gte(n,50)'"
+        )
+
+        def blue(png: bytes) -> bool:
+            with Image.open(BytesIO(png)) as im:
+                r, _, b = im.convert("RGB").getpixel((0, 0))
+            return b > r
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mp4 = Path(tmp) / "clip.mp4"
+            make = ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", still_red_until_blue_at_5s, "-fps_mode", "vfr"]
+            subprocess.run([*make, "-pix_fmt", "yuv420p", str(mp4)], check=True)
+            for at in (2000, 4999, 5000, 9000):
+                (clip,), meta = scrub_clip(video_path=mp4, at_ms=at)
+                (stamp,) = meta["timestamps_ms"]
+                self.assertLessEqual(stamp, at)
+                self.assertEqual((blue(clip.data), stamp >= 5000), (at >= 5000, at >= 5000), at)
+            ticks = extract_frames(mp4, start_ms=1050, end_ms=9000)
+            self.assertEqual({blue(f.image) for f in ticks}, {False, True})
+            for f in ticks:
+                self.assertGreaterEqual(f.timestamp_ms, 1050)
+                self.assertEqual(blue(f.image), f.timestamp_ms >= 5000, f.timestamp_ms)
 
     def test_a_recording_without_a_stated_duration_is_measured(self):
         if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):

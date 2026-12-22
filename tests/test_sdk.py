@@ -484,7 +484,7 @@ class SDKTest(unittest.IsolatedAsyncioTestCase):
             clip = MediaClip(kind="video", mime="video/mp4", data=mp4.read_bytes())
         session, _, _ = self.session(_Returns(media=[clip]), "image", "audio", "video")
         await session.use({"kind": "watch"}, "Watch")
-        ends = []
+        ends = set()
         for times in (
             {"at_ms": 2000},
             {"at_ms": 10**20},
@@ -492,9 +492,9 @@ class SDKTest(unittest.IsolatedAsyncioTestCase):
             {"start_ms": 10**20, "end_ms": 10**21},
         ):
             obs = await session.use({"kind": "scrub", **times}, "Look at the end")
-            ends.append((obs.media[-1].timestamps_ms, obs.media[-1].data))
-        self.assertEqual(len(set(ends)), 1)
-        self.assertTrue(1900 < ends[0][0][0] < 2000)
+            ends.add(obs.media[-1].data)
+            self.assertTrue(1900 < obs.media[-1].timestamps_ms[0] <= 2000, times)
+        self.assertEqual(len(ends), 1)
         with self.assertRaises(ValueError):
             await session.use(
                 {"kind": "scrub", "start_ms": 3000, "end_ms": 4000, "include_audio": True}, "Listen past the end"
