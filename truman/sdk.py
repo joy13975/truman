@@ -6,6 +6,7 @@ import asyncio
 import base64
 import json
 import secrets
+import tempfile
 import time
 import uuid
 from abc import ABC, abstractmethod
@@ -17,7 +18,17 @@ from typing import Any
 
 import httpx
 
-from .motor import MotorModel
+from .broker import DEFAULT_EFFORT
+from .cli import RUN_LIMITS
+from .ios_device import (
+    DEFAULT_IOS_VIEWPORT,
+    IOS_CLOCK_DISTORTION,
+    IOS_SIMULATOR_EMULATION_LIMIT,
+    action_to_broker_command,
+    format_ios_observation,
+    ios_instructions,
+)
+from .motor import WAIT_MS_RANGE, MotorModel, bounded_int
 
 HUMAN_INSTRUCTIONS = (
     "Act as the person described below. Use only ordinary product interfaces. "
@@ -190,12 +201,10 @@ class IOSDeviceAdapter(Device):
         out_dir: Path | None = None,
         slot: int = 0,
     ):
-        from .ios_device import ios_instructions
-
         self._ios = dict(ios)
         self._accessibility = bool(accessibility)
         self.instructions = ios_instructions(self._accessibility)
-        self.viewport = (402, 874)
+        self.viewport = DEFAULT_IOS_VIEWPORT
         self.brokered_scope = self._ios.get("target", "simulator") == "simulator"
         self._out_dir = Path(out_dir) if out_dir is not None else None
         self._slot = slot
@@ -213,8 +222,6 @@ class IOSDeviceAdapter(Device):
         self._sid = sid
 
     async def open(self) -> None:
-        import tempfile
-
         from .ios_broker import _IOSBroker
 
         if self._out_dir is None:
@@ -235,12 +242,6 @@ class IOSDeviceAdapter(Device):
         self._target = info.get("target", self._target)
 
     async def act(self, command: dict[str, Any]) -> DeviceObservation:
-        from .ios_device import (
-            IOS_CLOCK_DISTORTION,
-            IOS_SIMULATOR_EMULATION_LIMIT,
-            action_to_broker_command,
-        )
-
         if self._broker is None:
             raise RuntimeError("IOSDeviceAdapter is not open")
         self._step += 1
@@ -259,11 +260,7 @@ class IOSDeviceAdapter(Device):
             self._height = int(reply["height"])
             self.viewport = (self._width, self._height)
         crashed = bool(reply.get("crashed", False))
-        info = f"iOS {self._width}x{self._height}pt ({self._target})"
-        if reply.get("a11y"):
-            info += "\n" + reply["a11y"]
-        if crashed:
-            info += " [App process exited unexpectedly]"
+        info = format_ios_observation(self._width, self._height, self._target, reply)
         return DeviceObservation(
             text=info,
             image=base64.b64decode(reply["image"]),
@@ -324,60 +321,16 @@ class DeviceSession:
         )
 
     def _perturb(self, action: dict[str, Any]) -> tuple[dict[str, Any], int, int]:
-        kind = action["kind"]
-        if kind == "wait":
-            ms = int(action["ms"])
-            if not 0 <= ms <= 60000:
-                raise ValueError("Duration outside 0–60000 ms")
+        if not isinstance(action, dict) or not isinstance(action.get("kind"), str) or not action["kind"]:
+            raise ValueError("Action must be a dict with non-empty string kind")
+        if self.motor is not None:
+            return self.motor.perturb(action)
+        if action["kind"] == "wait":
+            if "ms" not in action:
+                raise ValueError("wait requires ms")
+            ms = bounded_int(action["ms"], "ms", *WAIT_MS_RANGE)
             return dict(action, ms=ms), 0, ms
-        if not self.motor:
-            return dict(action), 0, 0
-        delivered = dict(action)
-        gesture_ms = 0
-        if kind == "path":
-            dur_ms = int(action.get("ms", 600))
-            if not 50 <= dur_ms <= 30000:
-                raise ValueError("Path ms must be 50–30000")
-            delivered["points"] = self.motor.path_points(action.get("points"))
-            gesture_ms = self.motor.jitter_ms(dur_ms, low=50, high=30000)
-            delivered["ms"] = gesture_ms
-            return delivered, gesture_ms, 0
-        if "x" in action and "y" in action:
-            x, y = self.motor.aim(action["x"], action["y"])
-            delivered["x"], delivered["y"] = x, y
-            if kind in ("tap", "click"):
-                gesture_ms = self.motor.tap_ms()
-                delivered["delay_ms"] = gesture_ms
-            elif kind == "hold":
-                ms = int(action.get("ms", 700))
-                if not 50 <= ms <= 10000:
-                    raise ValueError("Hold duration must be 50–10000 ms")
-                gesture_ms = self.motor.jitter_ms(ms)
-                delivered["ms"] = gesture_ms
-            elif kind == "drag" and "to_x" in action and "to_y" in action:
-                end = self.motor.aim(action["to_x"], action["to_y"])
-                delivered["to_x"], delivered["to_y"] = end
-                hold_ms = int(action.get("hold_ms", 0))
-                dur_ms = int(action.get("ms", 450))
-                if not 0 <= hold_ms <= 10000 or not 50 <= dur_ms <= 10000:
-                    raise ValueError("Drag hold_ms (0–10000) or ms (50–10000) out of range")
-                actual_dur = self.motor.jitter_ms(dur_ms)
-                delivered["ms"] = actual_dur
-                if hold_ms > 0:
-                    actual_hold = self.motor.jitter_ms(hold_ms)
-                    delivered["hold_ms"] = actual_hold
-                    gesture_ms = actual_hold + actual_dur
-                else:
-                    delivered["points"] = self.motor.arc_points((x, y), end)
-                    gesture_ms = actual_dur
-            elif kind == "scroll":
-                if "dy" in action:
-                    delivered["dy"] = self.motor.scroll_delta(action["dy"])
-                if "dx" in action:
-                    delivered["dx"] = self.motor.scroll_delta(action["dx"])
-                gesture_ms = self.motor.scroll_ms()
-                delivered["duration_ms"] = gesture_ms
-        return delivered, gesture_ms, 0
+        return dict(action), 0, 0
 
     def _save_file(self, rel_path: str, data: bytes) -> None:
         if len(data) > 8 << 20:
@@ -395,9 +348,7 @@ class DeviceSession:
             if self.closed or self.interrupted:
                 return DeviceObservation(text="Device closed. Finish now.")
             check_action(action, state, intent, self.human)
-            think_ms = int(action.get("think_ms", 0))
-            if not 0 <= think_ms <= 60000:
-                raise ValueError("Duration outside 0–60000 ms")
+            think_ms = bounded_int(action.get("think_ms", 0), "think_ms", *WAIT_MS_RANGE)
             self.step += 1
             info = dict(session=self.sid, step=self.step)
             t = time.monotonic()
@@ -585,7 +536,7 @@ def make_responses_ask(
         model = model or mdl
         effort = effort or eff
     else:
-        effort = effort or "medium"
+        effort = effort or DEFAULT_EFFORT
     url = endpoint.rstrip("/") + "/responses"
 
     def ask(prompt: str) -> dict[str, Any]:
@@ -659,7 +610,7 @@ class ResponsesExecutor(Executor):
 
     def _connection(self) -> tuple[str, str, str, str]:
         if self._endpoint and self._api_key and self._model:
-            return self._endpoint.rstrip("/"), self._api_key, self._model, self._effort or "medium"
+            return self._endpoint.rstrip("/"), self._api_key, self._model, self._effort or DEFAULT_EFFORT
         from .broker import provider
 
         ep, key, mdl, eff = provider(visual=self._visual)
@@ -837,14 +788,6 @@ async def _run_participant(
     human = review.get("participant", "human") == "human"
     if hasattr(device, "_bind_run_context"):
         device._bind_run_context(out_dir, slot, sid)
-    dev_session = DeviceSession(
-        sid,
-        device,
-        seed=seed,
-        human=human,
-        out_dir=out_dir,
-        emit=emit,
-    )
     answers: list[str] = []
     snapshots: list[dict[str, str]] = []
     error: str | None = None
@@ -852,6 +795,14 @@ async def _run_participant(
     history: list[dict[str, Any]] = []
     await device.open()
     try:
+        dev_session = DeviceSession(
+            sid,
+            device,
+            seed=seed,
+            human=human,
+            out_dir=out_dir,
+            emit=emit,
+        )
         prompt = build_participant_prompt(review, device.instructions)
         emit(dict(op="start", session=sid, prompt=prompt, slot=slot, seed=seed, role="participant"))
         if replay_actions is not None:
@@ -981,8 +932,8 @@ async def run_study(
     slots: int | None = None,
     out_dir: Path | None = None,
     checker: Callable[[dict[str, Any]], dict[str, Any] | Awaitable[dict[str, Any]]] | None = None,
-    timeout: float = 420.0,
-    max_calls: int = 64,
+    timeout: float = float(RUN_LIMITS["timeout"]),
+    max_calls: int = RUN_LIMITS["calls"],
     max_cost: float | None = None,
     allow_unisolated: bool = False,
     seeds: list[int] | None = None,

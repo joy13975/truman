@@ -208,6 +208,8 @@ class Host(TestCase):
         self.assertIn("accessibility tree enabled", rev["access"])
         ran = json.loads(self.call("run", "fresh"))
         run_dir = Path(".truman/runs") / ran["id"]
+        (run_dir / "ses_1").mkdir()
+        (run_dir / "ses_1/screen-1.png").write_bytes(b"\x89PNG")
         (run_dir / "events.jsonl").write_text(
             "\n".join(
                 map(
@@ -248,6 +250,8 @@ class Host(TestCase):
         ]
         ran = json.loads(self.call("run", "spring"))
         run_dir = Path(".truman/runs") / ran["id"]
+        (run_dir / "s1").mkdir()
+        (run_dir / "s1/screen-1.png").write_bytes(b"\x89PNG")
         (run_dir / "events.jsonl").write_text(
             "\n".join(
                 map(
@@ -290,4 +294,20 @@ class Host(TestCase):
     def test_prepare_does_not_require_docker_image_check(self):
         with patch("truman.cli.image_checksum", side_effect=AssertionError("should not check docker")):
             self.call("prepare", "spring")
+
+    def test_report_rejects_zero_action_unaided_discovery_and_missing_screenshots(self):
+        self.invoke.return_value = [
+            dict(id="s0", stop_reason="voluntary", interrupted=False, snapshots=[], answers=["done"], interview="")
+        ]
+        ran = json.loads(self.call("run", "spring"))
+        run_dir = Path(".truman/runs") / ran["id"]
+        # Zero actions and a non-existent screenshot path in events.jsonl
+        (run_dir / "events.jsonl").write_text(
+            json.dumps(dict(op="after", session="s0", step=1, text="ok", image="s0/missing.png")) + "\n"
+        )
+        digest = json.loads(self.call("report", ran["id"]))
+        self.assertFalse(digest["provenance"]["allows_unaided_discovery"])
+        self.assertIn("NO_ACTIONS", digest["provenance"]["citation"])
+        self.assertEqual(digest["sessions"][0]["screenshots"], [])
+
 

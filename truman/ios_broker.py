@@ -15,6 +15,9 @@ import uuid
 from contextlib import suppress
 from pathlib import Path
 
+from .ios_device import _BUTTONS, _COORD_GESTURES, _EDGE_PRESETS, _check_single_line_text
+from .motor import finite_float, validate_points
+
 DIAGNOSTIC_REPORTS = Path.home() / "Library" / "Logs" / "DiagnosticReports"
 DEFAULT_KEYBOARDS = ["en_US@sw=QWERTY;hw=Automatic"]
 
@@ -117,6 +120,30 @@ def _apply_base_defaults(udid: str, keyboards: list[str] | None = None):
     _run(["xcrun", "simctl", "spawn", udid, "defaults", "write", "-g", "AppleLanguages", "-array", "en"], check=False)
 
 
+def _boot_simulator(udid: str):
+    _run(["xcrun", "simctl", "boot", udid], timeout=60)
+    _run(["xcrun", "simctl", "bootstatus", udid, "-b"], timeout=120)
+
+
+def _destroy_simulator(udid: str):
+    _run(["xcrun", "simctl", "shutdown", udid], check=False, timeout=30)
+    _run(["xcrun", "simctl", "delete", udid], check=False, timeout=30)
+    _terminate_hid_brokers(udid)
+
+
+def _stop_video(proc):
+    if proc and proc.poll() is None:
+        with suppress(OSError):
+            proc.send_signal(signal.SIGINT)
+        with suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=8)
+        if proc.poll() is None:
+            with suppress(OSError):
+                proc.kill()
+            with suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=3)
+
+
 def ensure_cached_base_simulator(device_type: str, runtime_name: str | None = None) -> str:
     """Return a clean shutdown base Simulator UDID for APFS cloning, creating it once per (device_type, runtime)."""
     dt, rt = resolve_device_and_runtime(device_type, runtime_name)
@@ -128,7 +155,14 @@ def ensure_cached_base_simulator(device_type: str, runtime_name: str | None = No
     with lock_path.open("a+") as lock_fh:
         fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
         try:
-            index = json.loads(index_path.read_text()) if index_path.is_file() else {}
+            index = {}
+            if index_path.is_file():
+                try:
+                    loaded = json.loads(index_path.read_text())
+                    if isinstance(loaded, dict):
+                        index = loaded
+                except json.JSONDecodeError:
+                    index = {}
             existing = index.get(key)
             if existing:
                 state = _simulator_state(existing)
@@ -138,16 +172,16 @@ def ensure_cached_base_simulator(device_type: str, runtime_name: str | None = No
                     _run(["xcrun", "simctl", "shutdown", existing], check=False, timeout=30)
                     if _simulator_state(existing) == "Shutdown":
                         return existing
+                if state is not None:
+                    _destroy_simulator(existing)
             name = f"truman-base-{uuid.uuid4().hex[:8]}"
             udid = _run(["xcrun", "simctl", "create", name, dt, rt], timeout=60).stdout.strip()
             try:
-                _run(["xcrun", "simctl", "boot", udid], timeout=60)
-                _run(["xcrun", "simctl", "bootstatus", udid, "-b"], timeout=120)
+                _boot_simulator(udid)
                 _apply_base_defaults(udid)
                 _run(["xcrun", "simctl", "shutdown", udid], timeout=30)
             except BaseException:
-                _run(["xcrun", "simctl", "shutdown", udid], check=False, timeout=30)
-                _run(["xcrun", "simctl", "delete", udid], check=False, timeout=30)
+                _destroy_simulator(udid)
                 raise
             index[key] = udid
             tmp = index_path.with_suffix("." + uuid.uuid4().hex)
@@ -156,6 +190,21 @@ def ensure_cached_base_simulator(device_type: str, runtime_name: str | None = No
             return udid
         finally:
             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+
+def _matches_hid_broker(cmd: str, udid: str) -> bool:
+    try:
+        tokens = shlex.split(cmd)
+    except ValueError:
+        tokens = cmd.split()
+    if not tokens or os.path.basename(tokens[0]) != "axe" or "hid-broker" not in tokens[1:]:
+        return False
+    for idx, tok in enumerate(tokens[1:], start=1):
+        if tok == f"--udid={udid}":
+            return True
+        if tok == "--udid" and idx + 1 < len(tokens) and tokens[idx + 1] == udid:
+            return True
+    return False
 
 
 def _terminate_hid_brokers(udid: str):
@@ -168,8 +217,7 @@ def _terminate_hid_brokers(udid: str):
         parts = line.strip().split(None, 1)
         if len(parts) != 2 or not parts[0].isdigit():
             continue
-        cmd = parts[1]
-        if "hid-broker" in cmd and "axe" in cmd and f"--udid {udid}" in cmd:
+        if _matches_hid_broker(parts[1], udid):
             pids.append(int(parts[0]))
     for pid in pids:
         with suppress(ProcessLookupError, PermissionError):
@@ -204,6 +252,9 @@ class _AxeSession:
         return json.loads(line)
 
     def run(self, command: str) -> dict:
+        if not isinstance(command, str) or not command.strip():
+            raise ValueError("AXe command must be a non-empty single line")
+        _check_single_line_text(command, "axe command")
         with self.lock:
             self.proc.stdin.write(command + "\n")
             self.proc.stdin.flush()
@@ -231,32 +282,47 @@ class _AxeSession:
         _terminate_hid_brokers(self.udid)
 
 
+def _fmt_num(value, field: str) -> str:
+    num = finite_float(value, field)
+    return str(int(num)) if isinstance(value, int) and not isinstance(value, bool) else str(num)
+
+
 def format_axe_command(cmd: dict) -> str | None:
+    if not isinstance(cmd, dict) or "op" not in cmd:
+        raise ValueError("AXe command dict requires op")
     op = cmd["op"]
     if op == "observe":
         return None
     if op == "touch_hold":
-        delay = round(cmd["delay_ms"] / 1000, 3)
-        return f"touch -x {cmd['x']} -y {cmd['y']} --down --up --delay {delay}"
-    if op == "drag_hold":
-        hold = round(cmd["hold_ms"] / 1000, 3)
-        dur = round(cmd["duration_ms"] / 1000, 3)
-        return (
-            f"drag --start-x {cmd['start_x']} --start-y {cmd['start_y']} "
-            f"--end-x {cmd['end_x']} --end-y {cmd['end_y']} --hold {hold} --duration {dur} --steps 40"
-        )
-    if op == "draw":
-        dur = round(cmd["duration_ms"] / 1000, 3)
-        pts = " ".join(f"{x},{y}" for x, y in cmd["points"])
-        return f"draw {pts} --duration {dur}"
-    if op == "swipe":
-        dur = round(cmd["duration_ms"] / 1000, 3)
-        return (
-            f"swipe --start-x {cmd['start_x']} --start-y {cmd['start_y']} "
-            f"--end-x {cmd['end_x']} --end-y {cmd['end_y']} --duration {dur}"
-        )
-    if op == "gesture":
-        parts = ["gesture", cmd["name"]]
+        x = round(finite_float(cmd.get("x"), "x"))
+        y = round(finite_float(cmd.get("y"), "y"))
+        delay = round(finite_float(cmd.get("delay_ms"), "delay_ms") / 1000, 3)
+        line = f"touch -x {x} -y {y} --down --up --delay {delay}"
+    elif op == "drag_hold":
+        sx = round(finite_float(cmd.get("start_x"), "start_x"))
+        sy = round(finite_float(cmd.get("start_y"), "start_y"))
+        ex = round(finite_float(cmd.get("end_x"), "end_x"))
+        ey = round(finite_float(cmd.get("end_y"), "end_y"))
+        hold = round(finite_float(cmd.get("hold_ms"), "hold_ms") / 1000, 3)
+        dur = round(finite_float(cmd.get("duration_ms"), "duration_ms") / 1000, 3)
+        line = f"drag --start-x {sx} --start-y {sy} --end-x {ex} --end-y {ey} --hold {hold} --duration {dur} --steps 40"
+    elif op == "draw":
+        dur = round(finite_float(cmd.get("duration_ms"), "duration_ms") / 1000, 3)
+        parsed = validate_points(cmd.get("points"), field="draw.points")
+        pts = " ".join(f"{round(x)},{round(y)}" for x, y in parsed)
+        line = f"draw {pts} --duration {dur}"
+    elif op == "swipe":
+        sx = round(finite_float(cmd.get("start_x"), "start_x"))
+        sy = round(finite_float(cmd.get("start_y"), "start_y"))
+        ex = round(finite_float(cmd.get("end_x"), "end_x"))
+        ey = round(finite_float(cmd.get("end_y"), "end_y"))
+        dur = round(finite_float(cmd.get("duration_ms"), "duration_ms") / 1000, 3)
+        line = f"swipe --start-x {sx} --start-y {sy} --end-x {ex} --end-y {ey} --duration {dur}"
+    elif op == "gesture":
+        name = cmd.get("name")
+        if not isinstance(name, str) or (name not in _EDGE_PRESETS and name not in _COORD_GESTURES):
+            raise ValueError(f"Unsupported iOS gesture: {name}")
+        parts = ["gesture", name]
         flag_map = {
             "x": "-x",
             "y": "-y",
@@ -275,17 +341,34 @@ def format_axe_command(cmd: dict) -> str | None:
         }
         for key, flag in flag_map.items():
             if key in cmd:
-                parts.extend([flag, str(cmd[key])])
-        return " ".join(parts)
-    if op == "type":
-        return f"type {shlex.quote(cmd['text'])}"
-    if op == "key":
-        return f"key {shlex.quote(cmd['key'])}"
-    if op == "button":
-        return f"button {cmd['name']}"
-    if op == "a11y":
-        return "describe-ui --minimal-keys"
-    raise ValueError(f"Unsupported iOS broker op: {op}")
+                parts.extend([flag, _fmt_num(cmd[key], f"gesture.{key}")])
+        line = " ".join(parts)
+    elif op == "type":
+        raw_text = cmd.get("text")
+        if not isinstance(raw_text, str):
+            raise ValueError("type.text must be a string")
+        _check_single_line_text(raw_text, "type.text")
+        line = f"type {shlex.quote(raw_text)}"
+    elif op == "key":
+        raw_key = cmd.get("key")
+        if isinstance(raw_key, bool) or not (
+            isinstance(raw_key, int) or (isinstance(raw_key, str) and raw_key.isdigit())
+        ):
+            raise ValueError(f"key must be an integer HID keycode (0–255), got {raw_key!r}")
+        code = int(raw_key)
+        if not 0 <= code <= 255:
+            raise ValueError("key must be 0–255")
+        line = f"key {code}"
+    elif op == "button":
+        btn = cmd.get("name")
+        if not isinstance(btn, str) or btn not in _BUTTONS:
+            raise ValueError(f"Unsupported iOS button: {btn}")
+        line = f"button {btn}"
+    elif op == "a11y":
+        line = "describe-ui --minimal-keys"
+    else:
+        raise ValueError(f"Unsupported iOS broker op: {op}")
+    return _check_single_line_text(line, "axe command")
 
 
 def _panel_points(displays_result: dict) -> tuple[int, int, float]:
@@ -333,8 +416,7 @@ class _IOSBroker:
         return udid, True, False
 
     def _configure_simulator(self, udid: str, bundle_id: str, *, from_cached_base: bool = False):
-        _run(["xcrun", "simctl", "boot", udid], timeout=60)
-        _run(["xcrun", "simctl", "bootstatus", udid, "-b"], timeout=120)
+        _boot_simulator(udid)
         if not from_cached_base or self.ios.get("keyboards"):
             _apply_base_defaults(udid, self.ios.get("keyboards"))
         if appearance := self.ios.get("appearance"):
@@ -422,18 +504,27 @@ class _IOSBroker:
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                     )
+                state = {
+                    "slot": slot,
+                    "udid": udid,
+                    "owned": owned,
+                    "bundle_id": bundle_id,
+                    "pid": pid,
+                    "axe": axe_session,
+                    "width": width,
+                    "height": height,
+                    "scale": scale,
+                    "video": video_proc,
+                }
                 with self.lock:
                     if self._closing:
                         raise RuntimeError("iOS broker is closing")
+                    self.slots[slot] = state
             except BaseException:
-                if video_proc and video_proc.poll() is None:
-                    with suppress(OSError):
-                        video_proc.send_signal(signal.SIGINT)
+                _stop_video(video_proc)
                 if axe_session:
                     axe_session.close()
-                _run(["xcrun", "simctl", "shutdown", udid], check=False, timeout=30)
-                _run(["xcrun", "simctl", "delete", udid], check=False, timeout=30)
-                _terminate_hid_brokers(udid)
+                _destroy_simulator(udid)
                 with self.lock:
                     self._active_udids.discard(udid)
                 raise
@@ -441,23 +532,23 @@ class _IOSBroker:
             udid = self.ios["udid"]
             owned = False
             pid = self._launch_app(udid, app_path, bundle_id)
-            axe_session = None
             width, height, scale = 390, 844, 3
-            video_proc = None
-        state = {
-            "slot": slot,
-            "udid": udid,
-            "owned": owned,
-            "bundle_id": bundle_id,
-            "pid": pid,
-            "axe": axe_session,
-            "width": width,
-            "height": height,
-            "scale": scale,
-            "video": video_proc,
-        }
-        with self.lock:
-            self.slots[slot] = state
+            state = {
+                "slot": slot,
+                "udid": udid,
+                "owned": owned,
+                "bundle_id": bundle_id,
+                "pid": pid,
+                "axe": None,
+                "width": width,
+                "height": height,
+                "scale": scale,
+                "video": None,
+            }
+            with self.lock:
+                if self._closing:
+                    raise RuntimeError("iOS broker is closing")
+                self.slots[slot] = state
         return {
             "udid": udid,
             "target": self.target,
@@ -538,20 +629,16 @@ class _IOSBroker:
             state = self.slots.pop(slot, None)
         if not state:
             return
-        if state.get("video") and state["video"].poll() is None:
-            with suppress(OSError):
-                state["video"].send_signal(signal.SIGINT)
-            with suppress(subprocess.TimeoutExpired):
-                state["video"].wait(timeout=8)
+        _stop_video(state.get("video"))
         if state.get("axe"):
             state["axe"].close()
         if self.target == "simulator":
             _run(["xcrun", "simctl", "terminate", state["udid"], state["bundle_id"]], check=False, timeout=15)
             if state.get("owned"):
-                _run(["xcrun", "simctl", "shutdown", state["udid"]], check=False, timeout=30)
-                _run(["xcrun", "simctl", "delete", state["udid"]], check=False, timeout=30)
+                _destroy_simulator(state["udid"])
                 with self.lock:
                     self._active_udids.discard(state["udid"])
+                return
         _terminate_hid_brokers(state["udid"])
 
     def begin_close(self):
@@ -581,9 +668,7 @@ class _IOSBroker:
             stray = list(self._active_udids)
             self._active_udids.clear()
         for udid in stray:
-            _run(["xcrun", "simctl", "shutdown", udid], check=False, timeout=30)
-            _run(["xcrun", "simctl", "delete", udid], check=False, timeout=30)
-            _terminate_hid_brokers(udid)
+            _destroy_simulator(udid)
 
 
 def __getattr__(name: str):

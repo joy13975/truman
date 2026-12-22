@@ -254,3 +254,124 @@ class IOSUnitTest(unittest.IsolatedAsyncioTestCase):
                             main(["run", "demo", "--slots", "3"])
             finally:
                 os.chdir(old)
+
+    def test_axe_injection_and_malformed_actions_rejected_with_value_error(self):
+        from truman.ios_broker import _AxeSession
+        from truman.ios_device import action_to_broker_command, build_ios_command
+        from truman.motor import MotorModel
+
+        # 1. Line-framing and flag injection via gesture/type/key must raise ValueError
+        for bad_action in (
+            {"kind": "gesture", "name": "pinch", "x": 100, "y": 200, "scale": "2\nscreenshot --output /tmp/pwn.png"},
+            {"kind": "gesture", "name": "pinch", "x": 100, "y": 200, "scale": "2 --udid OTHER"},
+            {"kind": "gesture", "name": "pinch", "scale": float("nan")},
+            {"kind": "gesture", "name": "pinch", "scale": float("inf")},
+            {"kind": "type", "text": "hi\nbutton lock"},
+            {"kind": "type", "text": "hi\rbutton lock"},
+            {"kind": "key", "key": "40\nbutton lock"},
+            {"kind": "key", "key": "40 --udid OTHER"},
+        ):
+            with self.subTest(bad_action=bad_action):
+                with self.assertRaises(ValueError):
+                    cmd, _, _ = action_to_broker_command(bad_action, accessibility=False, width=402, height=874)
+                    format_axe_command(cmd)
+
+        for bad_cmd in (
+            {"op": "gesture", "name": "pinch", "scale": "2\nscreenshot --output /tmp/pwn.png"},
+            {"op": "type", "text": "hi\nbutton lock"},
+            {"op": "key", "key": "40\nbutton lock"},
+            {"op": "button", "name": "home\nlock"},
+        ):
+            with self.subTest(bad_cmd=bad_cmd):
+                with self.assertRaises(ValueError):
+                    format_axe_command(bad_cmd)
+
+        # Direct _AxeSession.run guard against newlines / control characters
+        sess = _AxeSession.__new__(_AxeSession)
+        sess.lock = MagicMock()
+        sess.lock.__enter__ = MagicMock(return_value=None)
+        sess.lock.__exit__ = MagicMock(return_value=None)
+        sess.proc = MagicMock()
+        with self.assertRaises(ValueError):
+            sess.run("ping\nbutton lock")
+        sess.proc.stdin.write.assert_not_called()
+
+        # 2. Malformed shapes must raise ValueError (not TypeError/KeyError/IndexError)
+        motor = MotorModel(42, 402, 874)
+        for malformed in (
+            {"kind": "tap", "x": None, "y": 200},
+            {"kind": "tap", "x": 100},
+            {"kind": "hold", "x": 100, "y": 200, "ms": None},
+            {"kind": "drag", "x": 10, "y": 20},
+            {"kind": "drag", "x": 10, "y": 20, "to_x": 30, "to_y": 40, "points": [[10]]},
+            {"kind": "path", "points": [[10, 20], [30]]},
+            {"kind": "path", "points": [[10, 20], [None, 40]]},
+            {"kind": "scroll", "x": 100, "y": 200, "dy": None},
+            {"kind": "wait", "ms": None},
+            {"kind": "wait"},
+            {"kind": "type"},
+            {"kind": "key"},
+            {"kind": "button"},
+            {},
+        ):
+            with self.subTest(malformed=malformed):
+                with self.assertRaises(ValueError):
+                    action_to_broker_command(malformed, accessibility=False, width=402, height=874)
+                with self.assertRaises(ValueError):
+                    build_ios_command(malformed, motor, False)
+
+    def test_open_closing_race_cleans_up_resources_and_never_registers_slot(self):
+        import threading
+
+        broker = _IOSBroker.__new__(_IOSBroker)
+        broker.ios = {"bundle_id": "com.example.app", "record_video": True}
+        broker.target = "simulator"
+        broker.out = Path(tempfile.gettempdir())
+        broker.slots = {}
+        broker._active_udids = set()
+        broker._closing = False
+        broker.lock = threading.Lock()
+
+        fake_axe = MagicMock()
+        fake_axe.run.return_value = {"activePanel": {"boundsWidth": 1206, "boundsHeight": 2622, "pointScale": 3}}
+        fake_video = MagicMock()
+        fake_video.poll.return_value = None
+
+        # Simulate close_all() racing right before the final slot-registration lock acquisition
+        # (after recordVideo has started and before self.slots[slot] = state).
+        def start_video(*_a, **_kw):
+            broker.close_all()
+            return fake_video
+
+        with (
+            patch.object(broker, "_create_simulator", return_value=("UDID-RACE", True, False)),
+            patch.object(broker, "_configure_simulator"),
+            patch.object(broker, "_launch_app", return_value=123),
+            patch("truman.ios_broker._AxeSession", return_value=fake_axe),
+            patch("truman.ios_broker.subprocess.Popen", side_effect=start_video),
+            patch("truman.ios_broker._run"),
+            patch("truman.ios_broker._terminate_hid_brokers"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "closing"):
+                broker._open(0)
+
+        self.assertNotIn(0, broker.slots)
+        self.assertNotIn("UDID-RACE", broker._active_udids)
+        fake_axe.close.assert_called_once()
+        fake_video.send_signal.assert_called_once_with(signal.SIGINT)
+        fake_video.wait.assert_called()
+
+    def test_hid_broker_cleanup_handles_prefix_udid_and_equals_form(self):
+        ps_out = (
+            "101 /opt/homebrew/Cellar/axe/2.2.0/libexec/axe hid-broker --udid TARGET-1\n"
+            "102 /opt/homebrew/Cellar/axe/2.2.0/libexec/axe hid-broker --udid TARGET-10\n"
+            "103 /opt/homebrew/Cellar/axe/2.2.0/libexec/axe hid-broker --udid=TARGET-1\n"
+        )
+        killed = []
+        with (
+            patch("truman.ios_broker._run", return_value=subprocess.CompletedProcess([], 0, ps_out, "")),
+            patch("truman.ios_broker.os.kill", side_effect=lambda pid, sig: killed.append((pid, sig))),
+        ):
+            _terminate_hid_brokers("TARGET-1")
+        self.assertEqual(killed, [(101, signal.SIGTERM), (103, signal.SIGTERM)])
+

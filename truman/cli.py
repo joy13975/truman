@@ -16,6 +16,10 @@ from pathlib import Path
 
 RUN_LIMITS = dict(timeout=420, calls=64, attempts=3)
 SELF_LIMITS = dict(timeout=1200, calls=200, attempts=2)
+_LIMIT_FLAGS = (
+    ("timeout", "Wall-clock timeout in seconds"),
+    ("calls", "Max inference calls for the run chain"),
+)
 
 
 def access(review):
@@ -83,8 +87,6 @@ def parser():
     )
     review.add_argument("--participants", type=int, default=1)
     review.add_argument("--slots", type=int, default=None)
-    review.add_argument("--timeout", type=int, default=None, help="Wall-clock timeout in seconds")
-    review.add_argument("--calls", type=int, default=None, help="Max inference calls for the run chain")
     challenge = scenario("challenge", "Ask for reconsideration of a rewrite.")
     challenge.add_argument("--evidence", required=True)
     override = scenario("override", "Replace a briefing with disclosed assistance.")
@@ -94,9 +96,10 @@ def parser():
     run = scenario("run", "Accept the reviewed briefing and collect fresh evidence.")
     run.add_argument("--participants", type=int, default=1)
     run.add_argument("--slots", type=int, default=None)
-    run.add_argument("--timeout", type=int, default=None, help="Wall-clock timeout in seconds")
-    run.add_argument("--calls", type=int, default=None, help="Max inference calls for the run chain")
     run.add_argument("--max-cost", type=float, default=None, help="Optional USD spend ceiling for root chain")
+    for cmd in (review, run):
+        for flag, help_text in _LIMIT_FLAGS:
+            cmd.add_argument(f"--{flag}", type=int, default=None, help=help_text)
     for name, summary in [
         ("restart", "Start a fresh attempt linked to an earlier run."),
         ("replay", "Reproduce a recorded action sequence without testing discovery."),
@@ -243,7 +246,7 @@ def build_report_digest(runs_dir: Path, run_id: str | None = None) -> dict:
         for e in trace:
             if e.get("op") == "after" and e.get("image"):
                 cand = (folder / e["image"]).resolve()
-                if cand.is_relative_to(folder_resolved):
+                if cand.is_relative_to(folder_resolved) and cand.is_file():
                     screens.append(str(cand))
         actions = [
             {
@@ -301,6 +304,7 @@ def build_report_digest(runs_dir: Path, run_id: str | None = None) -> dict:
         digest["sessions"] = sessions
     host_override = bool(report.get("disclosure") or report.get("override_disclosure"))
     unisolated = bool(report.get("isolation_disclosures"))
+    no_actions = not sessions or any(s["action_count"] == 0 for s in sessions) or events_count == 0
     mode = report.get("mode", "unknown")
     status = report.get("status", "inconclusive")
     allows_unaided_discovery = (
@@ -308,7 +312,7 @@ def build_report_digest(runs_dir: Path, run_id: str | None = None) -> dict:
         and status == "completed"
         and not host_override
         and not unisolated
-        and bool(sessions)
+        and not no_actions
         and all(not s.get("interrupted") for s in sessions)
     )
     session_summary = (
@@ -320,7 +324,11 @@ def build_report_digest(runs_dir: Path, run_id: str | None = None) -> dict:
     )
     flags = [
         flag
-        for flag, active in (("HOST_OVERRIDE", host_override), ("UNISOLATED", unisolated))
+        for flag, active in (
+            ("HOST_OVERRIDE", host_override),
+            ("UNISOLATED", unisolated),
+            ("NO_ACTIONS", no_actions),
+        )
         if active
     ]
     run_key = report.get("id", folder.name)
@@ -765,14 +773,12 @@ def host(args):
                 prefix["override_disclosure"] = od
             report = {**prefix, **report}
         effective_limits = dict(RUN_LIMITS)
-        if getattr(args, "timeout", None) is not None:
-            if args.timeout <= 0:
-                raise ValueError("--timeout must be a positive integer")
-            effective_limits["timeout"] = args.timeout
-        if getattr(args, "calls", None) is not None:
-            if args.calls <= 0:
-                raise ValueError("--calls must be a positive integer")
-            effective_limits["calls"] = args.calls
+        for flag, _ in _LIMIT_FLAGS:
+            val = getattr(args, flag, None)
+            if val is not None:
+                if val <= 0:
+                    raise ValueError(f"--{flag} must be a positive integer")
+                effective_limits[flag] = val
         default_slots = 1 if review["surface"] == "ios" else 4
         if cmd not in ("run", "restart", "replay"):
             return show(

@@ -323,9 +323,12 @@ def invoke(job, out):
     def answer(event):
         try:
             data = {"value": dispatch(event)}
-        except (ValueError, httpx.HTTPError, RuntimeError) as e:
-            data = {"error": str(e)}
-            record(data)
+        except Exception as e:
+            err = f"{type(e).__name__}: {e}"
+            if isinstance(e, subprocess.CalledProcessError) and e.stderr:
+                err = f"{err} ({e.stderr.strip()[:300]})"
+            data = {"error": err}
+            record(dict(op="error", request=event.get("id"), error=err))
         try:
             send(dict(data, id=event["id"]))
         except BrokenPipeError:

@@ -476,3 +476,91 @@ class SDKTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(digest["provenance"]["participants"], 1)
             self.assertEqual(digest["sessions"][0]["artifacts"], ["Documents__state.txt"])
 
+    async def test_first_action_uses_opened_viewport_not_stale_placeholder(self):
+        from unittest.mock import patch
+
+        broker_events = []
+
+        class LargeDisplayBroker:
+            def __init__(self, review, out):
+                pass
+
+            def handle(self, event):
+                broker_events.append(event)
+                sub = event["sub"]
+                if sub == "open":
+                    return {"width": 1024, "height": 1366, "scale": 2, "target": "simulator", "udid": "U-IPAD"}
+                if sub == "act":
+                    return {
+                        "image": base64.b64encode(PNG).decode(),
+                        "width": 1024,
+                        "height": 1366,
+                        "a11y": None,
+                        "crashed": False,
+                    }
+                if sub == "snapshot":
+                    return {}
+                return {"closed": True}
+
+            def close_all(self):
+                pass
+
+        class TapFarCornerExecutor(Executor):
+            isolation = IsolationAttestation(fresh_session=True, scoped_tools=True)
+
+            async def run_turn(self, *, session_id, system, prompt, device, history, budget):
+                await device.use(
+                    {"kind": "tap", "x": 900, "y": 1200},
+                    "Tap lower-right button on iPad",
+                    {"noticed": "button", "belief": "tappable", "mood": "calm", "goal": "tap"},
+                )
+                return "Tapped"
+
+        review = {
+            "surface": "ios",
+            "participant": "human",
+            "model_profile": "iPad user.",
+            "brief": "Tap the button.",
+        }
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch("truman.ios_broker._IOSBroker", LargeDisplayBroker),
+        ):
+            await run_study(
+                review,
+                executor=TapFarCornerExecutor(),
+                device_factory=lambda slot, _seed: IOSDeviceAdapter({"bundle_id": "com.example.app"}, slot=slot),
+                out_dir=Path(tmp) / "ipad-run",
+                seeds=[42],
+            )
+            act_ev = next(e for e in broker_events if e["sub"] == "act")
+            self.assertGreater(act_ev["command"]["x"], 800)
+            self.assertGreater(act_ev["command"]["y"], 1100)
+
+    def test_scroll_and_gesture_perturbation_identical_between_sdk_and_ios_device(self):
+        from truman.ios_device import action_to_broker_command, build_ios_command
+        from truman.motor import MotorModel
+
+        seq = [
+            {"kind": "scroll", "x": 200, "y": 400, "dy": 250},
+            {"kind": "tap", "x": 150, "y": 300},
+            {"kind": "gesture", "name": "pinch", "x": 200, "y": 400, "scale": 2.0, "duration": 0.6},
+            {"kind": "drag", "x": 50, "y": 500, "to_x": 300, "to_y": 200, "ms": 400},
+        ]
+
+        cli_motor = MotorModel(42, 402, 874)
+        cli_results = [build_ios_command(a, cli_motor, False) for a in seq]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dev = _RecordingDevice(brokered_scope=True)
+            dev.viewport = (402, 874)
+            session = DeviceSession("s1", dev, seed=42, human=False, out_dir=Path(tmp), emit=lambda _e: None)
+            sdk_results = []
+            for a in seq:
+                perturbed, gesture_ms, wait_ms = session._perturb(a)
+                broker_cmd, _, _ = action_to_broker_command(perturbed, accessibility=False, width=402, height=874)
+                sdk_results.append((broker_cmd, gesture_ms, wait_ms))
+
+        self.assertEqual(cli_results, sdk_results)
+
+

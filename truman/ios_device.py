@@ -3,7 +3,21 @@
 import base64
 import time
 
-from .motor import MotorModel
+from .motor import (
+    DRAG_HOLD_MS_RANGE,
+    DRAG_MS_RANGE,
+    GESTURE_DURATION_S_RANGE,
+    HOLD_MS_RANGE,
+    PATH_MS_RANGE,
+    WAIT_MS_RANGE,
+    MotorModel,
+    bounded_int,
+    clamp_point,
+    finite_float,
+    validate_points,
+)
+
+DEFAULT_IOS_VIEWPORT = (402, 874)
 
 _EDGE_PRESETS = {
     "scroll-up",
@@ -66,42 +80,52 @@ def ios_instructions(accessibility: bool = False) -> str:
     return IOS_INSTRUCTIONS + IOS_A11Y_SUFFIX if accessibility else IOS_INSTRUCTIONS
 
 
-def _clamp_point(x: float, y: float, width: int, height: int) -> tuple[int, int]:
-    return (
-        max(1, min(width - 1, round(x))),
-        max(1, min(height - 1, round(y))),
-    )
+def format_ios_observation(width: int, height: int, target: str, reply: dict) -> str:
+    info = f"iOS {width}x{height}pt ({target})"
+    if reply.get("a11y"):
+        info += "\n" + reply["a11y"]
+    if reply.get("crashed"):
+        info += " [App process exited unexpectedly]"
+    return info
+
+
+def _require_field(action: dict, key: str):
+    if key not in action or action[key] is None:
+        raise ValueError(f"Missing required field: {key}")
+    return action[key]
+
+
+def _check_single_line_text(value: str, field: str) -> str:
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise ValueError(f"{field} contains forbidden control character")
+    return value
 
 
 def action_to_broker_command(
     action: dict, *, accessibility: bool, width: int, height: int
 ) -> tuple[dict, int, int]:
-    """Translate an already-perturbed iOS action dict into an _IOSBroker command."""
+    """Validate and translate an already-perturbed iOS action dict into an _IOSBroker command."""
+    if not isinstance(action, dict) or not isinstance(action.get("kind"), str) or not action["kind"]:
+        raise ValueError("Action must be a dict with non-empty string kind")
     kind = action["kind"]
     if kind == "observe":
         return {"op": "observe"}, 0, 0
     if kind == "wait":
-        ms = int(action["ms"])
-        if not 0 <= ms <= 60000:
-            raise ValueError("Duration outside 0–60000 ms")
+        ms = bounded_int(_require_field(action, "ms"), "ms", *WAIT_MS_RANGE)
         return {"op": "wait", "ms": ms}, 0, ms
     if kind == "tap":
-        x, y = _clamp_point(action["x"], action["y"], width, height)
-        delay_ms = int(action.get("delay_ms", 85))
+        x, y = clamp_point(_require_field(action, "x"), _require_field(action, "y"), width, height)
+        delay_ms = bounded_int(action.get("delay_ms", 85), "delay_ms", 0, HOLD_MS_RANGE[1])
         return {"op": "touch_hold", "x": x, "y": y, "delay_ms": delay_ms}, delay_ms, 0
     if kind == "hold":
-        x, y = _clamp_point(action["x"], action["y"], width, height)
-        ms = int(action.get("ms", 700))
-        if not 50 <= ms <= 10000:
-            raise ValueError("Hold duration must be 50–10000 ms")
+        x, y = clamp_point(_require_field(action, "x"), _require_field(action, "y"), width, height)
+        ms = bounded_int(action.get("ms", 700), "ms", *HOLD_MS_RANGE)
         return {"op": "touch_hold", "x": x, "y": y, "delay_ms": ms}, ms, 0
     if kind == "drag":
-        start = _clamp_point(action["x"], action["y"], width, height)
-        end = _clamp_point(action["to_x"], action["to_y"], width, height)
-        hold_ms = int(action.get("hold_ms", 0))
-        dur_ms = int(action.get("ms", 450))
-        if not 0 <= hold_ms <= 10000 or not 50 <= dur_ms <= 10000:
-            raise ValueError("Drag hold_ms (0–10000) or ms (50–10000) out of range")
+        start = clamp_point(_require_field(action, "x"), _require_field(action, "y"), width, height)
+        end = clamp_point(_require_field(action, "to_x"), _require_field(action, "to_y"), width, height)
+        hold_ms = bounded_int(action.get("hold_ms", 0), "hold_ms", *DRAG_HOLD_MS_RANGE)
+        dur_ms = bounded_int(action.get("ms", 450), "ms", *DRAG_MS_RANGE)
         if hold_ms > 0:
             return (
                 {
@@ -116,23 +140,23 @@ def action_to_broker_command(
                 hold_ms + dur_ms,
                 0,
             )
-        pts = action.get("points") or [[start[0], start[1]], [end[0], end[1]]]
+        if "points" in action and action["points"] is not None:
+            parsed = validate_points(action["points"], field="drag.points")
+            pts = [list(clamp_point(px, py, width, height)) for px, py in parsed]
+        else:
+            pts = [[start[0], start[1]], [end[0], end[1]]]
         return {"op": "draw", "points": pts, "duration_ms": dur_ms}, dur_ms, 0
     if kind == "path":
-        pts = action.get("points")
-        if not isinstance(pts, (list, tuple)) or not 2 <= len(pts) <= 1000:
-            raise ValueError("Path requires 2–1000 [x, y] points")
-        clamped = [list(_clamp_point(p[0], p[1], width, height)) for p in pts]
-        dur_ms = int(action.get("ms", 600))
-        if not 50 <= dur_ms <= 30000:
-            raise ValueError("Path ms must be 50–30000")
+        parsed = validate_points(action.get("points"), field="path.points")
+        clamped = [list(clamp_point(px, py, width, height)) for px, py in parsed]
+        dur_ms = bounded_int(action.get("ms", 600), "ms", *PATH_MS_RANGE)
         return {"op": "draw", "points": clamped, "duration_ms": dur_ms}, dur_ms, 0
     if kind == "scroll":
-        start = _clamp_point(action["x"], action["y"], width, height)
-        dy = int(action.get("dy", 0))
-        dx = int(action.get("dx", 0))
-        end = _clamp_point(start[0] - dx, start[1] - dy, width, height)
-        dur_ms = int(action.get("duration_ms", 350))
+        start = clamp_point(_require_field(action, "x"), _require_field(action, "y"), width, height)
+        dy = round(finite_float(action.get("dy", 0), "dy"))
+        dx = round(finite_float(action.get("dx", 0), "dx"))
+        end = clamp_point(start[0] - dx, start[1] - dy, width, height)
+        dur_ms = bounded_int(action.get("duration_ms", 350), "duration_ms", *DRAG_MS_RANGE)
         return (
             {
                 "op": "swipe",
@@ -147,20 +171,40 @@ def action_to_broker_command(
         )
     if kind == "gesture":
         name = action.get("name")
-        if name not in _EDGE_PRESETS and name not in _COORD_GESTURES:
+        if not isinstance(name, str) or (name not in _EDGE_PRESETS and name not in _COORD_GESTURES):
             raise ValueError(f"Unsupported iOS gesture: {name}")
-        payload = {"op": "gesture", "name": name}
+        payload: dict = {"op": "gesture", "name": name}
         for k in _GESTURE_FIELDS:
             if k in action:
-                payload[k] = action[k]
-        return payload, round(float(action.get("duration", 0.5)) * 1000), 0
+                val = finite_float(action[k], f"gesture.{k}")
+                payload[k] = int(val) if isinstance(action[k], int) and not isinstance(action[k], bool) else val
+        dur_s = finite_float(payload.get("duration", 0.5), "gesture.duration")
+        if not GESTURE_DURATION_S_RANGE[0] <= dur_s <= GESTURE_DURATION_S_RANGE[1]:
+            raise ValueError(
+                f"gesture duration must be {GESTURE_DURATION_S_RANGE[0]}–{GESTURE_DURATION_S_RANGE[1]} s"
+            )
+        return payload, round(dur_s * 1000), 0
     if kind == "type":
-        return {"op": "type", "text": str(action["text"])}, 0, 0
+        raw_text = _require_field(action, "text")
+        if not isinstance(raw_text, str):
+            raise ValueError("type.text must be a string")
+        return {"op": "type", "text": _check_single_line_text(raw_text, "type.text")}, 0, 0
     if kind == "key":
-        return {"op": "key", "key": str(action["key"])}, 0, 0
+        raw_key = _require_field(action, "key")
+        if isinstance(raw_key, bool):
+            raise ValueError("key must be an integer HID keycode (0–255)")
+        if isinstance(raw_key, int):
+            code = raw_key
+        elif isinstance(raw_key, str) and raw_key.isdigit():
+            code = int(raw_key)
+        else:
+            raise ValueError(f"key must be an integer HID keycode (0–255), got {raw_key!r}")
+        if not 0 <= code <= 255:
+            raise ValueError("key must be 0–255")
+        return {"op": "key", "key": str(code)}, 0, 0
     if kind == "button":
-        btn = str(action["name"])
-        if btn not in _BUTTONS:
+        btn = _require_field(action, "name")
+        if not isinstance(btn, str) or btn not in _BUTTONS:
             raise ValueError(f"Unsupported iOS button: {btn}")
         return {"op": "button", "name": btn}, 0, 0
     if kind == "a11y" and accessibility:
@@ -169,46 +213,12 @@ def action_to_broker_command(
 
 
 def build_ios_command(action: dict, motor: MotorModel, accessibility: bool) -> tuple[dict, int, int]:
-    """Perturb a raw iOS action with motor variation and translate to an _IOSBroker command."""
-    kind = action["kind"]
-    perturbed = dict(action)
-    if kind == "tap":
-        perturbed["x"], perturbed["y"] = motor.aim(action["x"], action["y"])
-        perturbed["delay_ms"] = motor.tap_ms()
-    elif kind == "hold":
-        perturbed["x"], perturbed["y"] = motor.aim(action["x"], action["y"])
-        ms = int(action.get("ms", 700))
-        if not 50 <= ms <= 10000:
-            raise ValueError("Hold duration must be 50–10000 ms")
-        perturbed["ms"] = motor.jitter_ms(ms)
-    elif kind == "drag":
-        start = motor.aim(action["x"], action["y"])
-        end = motor.aim(action["to_x"], action["to_y"])
-        hold_ms = int(action.get("hold_ms", 0))
-        dur_ms = int(action.get("ms", 450))
-        if not 0 <= hold_ms <= 10000 or not 50 <= dur_ms <= 10000:
-            raise ValueError("Drag hold_ms (0–10000) or ms (50–10000) out of range")
-        perturbed["x"], perturbed["y"] = start
-        perturbed["to_x"], perturbed["to_y"] = end
-        perturbed["ms"] = motor.jitter_ms(dur_ms)
-        if hold_ms > 0:
-            perturbed["hold_ms"] = motor.jitter_ms(hold_ms)
-        else:
-            perturbed["points"] = motor.arc_points(start, end)
-    elif kind == "path":
-        dur_ms = int(action.get("ms", 600))
-        if not 50 <= dur_ms <= 30000:
-            raise ValueError("Path ms must be 50–30000")
-        perturbed["points"] = motor.path_points(action.get("points"))
-        perturbed["ms"] = motor.jitter_ms(dur_ms, low=50, high=30000)
-    elif kind == "scroll":
-        perturbed["x"], perturbed["y"] = motor.aim(action["x"], action["y"])
-        perturbed["dy"] = motor.scroll_delta(action.get("dy", 0))
-        perturbed["dx"] = motor.scroll_delta(action.get("dx", 0))
-        perturbed["duration_ms"] = motor.scroll_ms()
-    return action_to_broker_command(
+    """Perturb a raw iOS action via MotorModel.perturb and translate to an _IOSBroker command."""
+    perturbed, gesture_ms, wait_ms = motor.perturb(action)
+    delivered, cmd_gesture_ms, cmd_wait_ms = action_to_broker_command(
         perturbed, accessibility=accessibility, width=motor.width, height=motor.height
     )
+    return delivered, gesture_ms or cmd_gesture_ms, wait_ms or cmd_wait_ms
 
 
 class IOSDevice:
@@ -222,8 +232,7 @@ class IOSDevice:
         self.accessibility = bool(config.get("accessibility", False))
         self.instructions = ios_instructions(self.accessibility)
         self.seed = config.get("seed", 0)
-        self.width = 402
-        self.height = 874
+        self.width, self.height = DEFAULT_IOS_VIEWPORT
         self.motor = MotorModel(self.seed, self.width, self.height)
         self.scale = 3
         self.target = "simulator"
@@ -257,9 +266,7 @@ class IOSDevice:
     async def act(self, action: dict) -> tuple[str, bytes]:
         start = time.monotonic()
         self.step += 1
-        think_ms = int(action.get("think_ms", 0))
-        if not 0 <= think_ms <= 60000:
-            raise ValueError("Duration outside 0–60000 ms")
+        think_ms = bounded_int(action.get("think_ms", 0), "think_ms", *WAIT_MS_RANGE)
         delivered, gesture_ms, wait_ms = self._build_command(action)
         reply = await self.call("act", slot=self.slot, step=self.step, command=delivered)
         if "width" in reply and "height" in reply:
@@ -284,9 +291,4 @@ class IOSDevice:
             "wall_ms": wall_ms,
             "crashed": crashed,
         }
-        info = f"iOS {self.width}x{self.height}pt ({self.target})"
-        if reply.get("a11y"):
-            info += "\n" + reply["a11y"]
-        if crashed:
-            info += " [App process exited unexpectedly]"
-        return info, png
+        return format_ios_observation(self.width, self.height, self.target, reply), png

@@ -232,3 +232,52 @@ print(json.dumps({"op": "result", "value": [r1, r2]}), flush=True)
         self.assertEqual(events[0]["role"], "review")
         self.assertEqual(events[0]["usage"]["total_tokens"], 55)
 
+    def test_ios_broker_subprocess_error_returns_error_reply_instead_of_hanging(self):
+        import subprocess
+        import sys
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from truman.broker import invoke
+
+        popen = subprocess.Popen
+
+        class FailingIOSBroker:
+            def __init__(self, review, out):
+                pass
+
+            def handle(self, event):
+                raise subprocess.CalledProcessError(1, ["xcrun", "simctl", "install"], stderr="install failed")
+
+            def begin_close(self):
+                pass
+
+            def close_all(self):
+                pass
+
+        def process(cmd, **kw):
+            return popen(
+                [
+                    sys.executable,
+                    "-c",
+                    """import json, sys
+input()
+print(json.dumps({"op": "ios", "sub": "open", "slot": 0, "id": "ios1"}), flush=True)
+reply = json.loads(input())
+print(json.dumps({"op": "result", "value": reply}), flush=True)
+""",
+                ],
+                **kw,
+            )
+
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch("truman.broker.provider", return_value=("http://fake", "tok", "m", "medium")),
+            patch("truman.ios_broker._IOSBroker", FailingIOSBroker),
+            patch("truman.broker.subprocess.Popen", process),
+        ):
+            reply = invoke(dict(op="run", review={"surface": "ios", "ios": {"bundle_id": "com.example"}}), Path(folder))
+        self.assertIn("error", reply)
+        self.assertIn("CalledProcessError", reply["error"])
+
+
