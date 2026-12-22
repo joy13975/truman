@@ -166,6 +166,7 @@ class ScreenTest(unittest.IsolatedAsyncioTestCase):
             <body><input autofocus value="{identity}" oninput="document.body.style.background=this.value==='{identity * 2}'?'lime':'red'">""",
             )
             async with self.pool.open(slot, root, dict(surface="browser")) as d:
+                await d.act(dict(kind="observe"))
                 await d.act(dict(kind="key", key="Control+a"))
                 await d.act(dict(kind="key", key="Control+c"))
                 await asyncio.wait_for(barrier.wait(), 5)
