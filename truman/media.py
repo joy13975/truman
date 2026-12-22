@@ -112,26 +112,35 @@ def _seconds(ms: int) -> str:
 
 def _ffmpeg(path: Path, *output: str) -> subprocess.CompletedProcess[bytes]:
     """Decode a recording from its start, because a cut before the input lands where the container can seek to."""
-    cmd = [_require_binary("ffmpeg"), "-v", "error", "-i", str(path), *output]
-    return subprocess.run(cmd, capture_output=True, check=False)
+    # One filter graph for the whole recording, because a rebuilt graph drops the moment before a size change.
+    cmd = [_require_binary("ffmpeg"), "-v", "error", "-reinit_filter", "0", "-i", str(path), *output]
+    return subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, check=False)
 
 
-def _decode(path: Path, *skip: str) -> tuple[list[Fraction], int]:
-    """Decode a recording and return when each of its frames starts and when the last one ends, in ms."""
+def _scale(width: int, height: int) -> str:
+    """Give every frame one size, whose pixels at three bytes each stay under the 8 MiB one session file may hold."""
+    shrink = min(1, 960 / width, 2880 / height)
+    return f"scale={max(1, round(width * shrink))}:{max(1, round(height * shrink))},format=rgb24"
+
+
+def _decode(path: Path, *skip: str) -> tuple[list[Fraction], int, str]:
+    """Decode a recording and return when each of its frames starts, when the last one ends, and how to scale it."""
     # The default time base is a guessed frame rate, which moves timestamps when the frames are uneven.
     res = _ffmpeg(path, "-sn", *skip, "-enc_time_base:v", "1:1000000", "-f", "framecrc", "pipe:1")
-    units, starts, ends = {}, [], []
+    units, starts, ends, scale = {}, [], [], ""
     for line in res.stdout.decode().splitlines():
         if line.startswith("#tb "):
             stream, unit = line[4:].split(":")
             units[stream] = 1000 * Fraction(unit.strip())
+        elif line.startswith("#dimensions "):
+            scale = _scale(*map(int, line.split(":")[1].split("x")))
         elif not line.startswith("#"):
             stream, _, start, length, *_ = (field.strip() for field in line.split(","))
             starts.append(int(start) * units[stream])
             ends.append((int(start) + int(length)) * units[stream])
     if res.returncode != 0 or not starts:
         raise MediaError(f"No frame of {path} can be decoded: {res.stderr.decode(errors='replace').strip()}")
-    return sorted(starts), round(max(ends))
+    return sorted(starts), round(max(ends)), scale
 
 
 def _luma_grid(image_bytes: bytes) -> Any:
@@ -366,9 +375,6 @@ def _measured(clip: MediaClip) -> MediaClip:
             return replace(clip, duration_ms=_duration_ms(Path(f.name)))
 
 
-FRAME_SCALE = "scale='min(960,iw)':-2"
-
-
 def extract_frames(
     video_path: Path,
     *,
@@ -378,13 +384,16 @@ def extract_frames(
 ) -> list[FrameSample]:
     """Return the screen at each tick of the recording's clock inside a range, stamped with that tick.
 
-    Ticks are a whole number of milliseconds apart, so a stamp is the exact moment that was read. A last screen that appears after the final tick is returned too, stamped with the moment it appears.
+    Ticks are a whole number of milliseconds apart, so a stamp is the exact moment that was read. A last screen that
+    appears after the final tick is returned too, stamped with the moment it appears, and a range too short to hold a
+    tick returns the screen at its start.
     """
     if fps <= 0:
         raise ValueError("fps must be > 0")
     cut = f"start={_seconds(start_ms or 0)}" + (f":end={_seconds(end_ms)}" if end_ms is not None else "")
+    starts, end, scale = _decode(video_path, "-an")
     # Rounding up holds each frame until the next one starts, so no tick shows a frame from after it.
-    vf = f"fps=1000/{max(1, round(1000 / fps))}:round=up,settb=1/1000,trim={cut},{FRAME_SCALE}"
+    vf = f"fps=1000/{max(1, int(1000 / fps))}:round=up,settb=1/1000,trim={cut},{scale}"
     with tempfile.TemporaryDirectory() as tmp:
         named_by_ms = ["-fps_mode", "passthrough", "-enc_time_base", "1:1000", "-frame_pts", "1", f"{tmp}/%d.png"]
         res = _ffmpeg(video_path, "-vf", vf, *named_by_ms)
@@ -392,10 +401,12 @@ def extract_frames(
             raise MediaError(f"ffmpeg frame extraction failed: {res.stderr.decode(errors='replace').strip()}")
         ticks = sorted((int(p.stem), p) for p in Path(tmp).iterdir())
         frames = [FrameSample(timestamp_ms=ms, image=p.read_bytes()) for ms, p in ticks]
-    starts, _ = _decode(video_path, "-an")
-    last = math.ceil(max((start for start in starts if end_ms is None or start < end_ms), default=-1))
-    if last > (frames[-1].timestamp_ms if frames else (start_ms or 0) - 1):
+    first_ms = start_ms or 0
+    last = max((ms for ms in map(math.ceil, starts) if end_ms is None or ms < end_ms), default=-1)
+    if last > (frames[-1].timestamp_ms if frames else first_ms - 1):
         frames.append(extract_frame_at(video_path, last))
+    elif not frames and starts[0] <= first_ms < end:
+        frames.append(replace(extract_frame_at(video_path, first_ms), timestamp_ms=first_ms))
     return frames
 
 
@@ -406,10 +417,10 @@ def extract_frame_at(video_path: Path, at_ms: int) -> FrameSample:
     """
     if at_ms < 0:
         raise ValueError("at_ms must be >= 0")
-    starts, _ = _decode(video_path, "-an")
+    starts, _, scale = _decode(video_path, "-an")
     shown = max((start for start in starts if start <= at_ms), default=starts[0])
     cut = ["-ss", f"{float(shown) / 1000:.6f}", "-frames:v", "1"]
-    res = _ffmpeg(video_path, *cut, "-vf", FRAME_SCALE, "-f", "image2pipe", "-vcodec", "png", "pipe:1")
+    res = _ffmpeg(video_path, *cut, "-vf", scale, "-f", "image2pipe", "-vcodec", "png", "pipe:1")
     if res.returncode != 0 or not res.stdout:
         raise MediaError(f"ffmpeg single-frame scrub failed at {at_ms}ms: {res.stderr.decode(errors='replace')}")
     return FrameSample(timestamp_ms=math.ceil(shown), image=res.stdout)
@@ -447,7 +458,7 @@ def scrub_clip(
     include_audio: bool = False,
 ) -> tuple[list[MediaClip], dict[str, Any]]:
     """Inspect a specific timestamp or time range from an archived clip without mutating app state."""
-    if source_frames is None and video_path is None:
+    if not source_frames and video_path is None:
         raise ValueError("scrub requires source_frames or video_path")
     if at_ms is None and (start_ms is None or end_ms is None):
         raise ValueError("scrub requires at_ms or both start_ms and end_ms")
@@ -455,11 +466,10 @@ def scrub_clip(
     if at_ms is not None:
         if at_ms < 0:
             raise ValueError("at_ms must be >= 0")
-        if source_frames:
-            frame = min(source_frames, key=lambda f: abs(f.timestamp_ms - at_ms))
-        else:
-            assert video_path is not None
+        if video_path is not None:
             frame = extract_frame_at(video_path, at_ms)
+        else:
+            frame = min(source_frames, key=lambda f: abs(f.timestamp_ms - at_ms))
         clip = MediaClip(
             kind="image",
             mime="image/png",
@@ -473,15 +483,14 @@ def scrub_clip(
     if start_ms < 0 or end_ms <= start_ms:
         raise ValueError("scrub range requires 0 <= start_ms < end_ms")
 
-    if source_frames:
-        window = [f for f in source_frames if start_ms <= f.timestamp_ms <= end_ms]
-        if not window:
-            window = [min(source_frames, key=lambda f: abs(f.timestamp_ms - (start_ms + end_ms) // 2))]
-    else:
-        assert video_path is not None
+    if video_path is not None:
         window = extract_frames(video_path, fps=fps, start_ms=start_ms, end_ms=end_ms)
         if not window:
             window = [extract_frame_at(video_path, start_ms)]
+    else:
+        window = [f for f in source_frames if start_ms <= f.timestamp_ms <= end_ms]
+        if not window:
+            window = [min(source_frames, key=lambda f: abs(f.timestamp_ms - (start_ms + end_ms) // 2))]
 
     sampled = sample_frames(window, strategy=strategy, max_frames=max_frames)
     clips: list[MediaClip] = []

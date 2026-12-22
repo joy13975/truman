@@ -1,6 +1,8 @@
 import itertools
+import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from io import BytesIO
@@ -21,6 +23,7 @@ from truman.media import (
     scrub_clip,
     scrub_recording,
 )
+from truman.sdk import MAX_FILE_BYTES
 
 
 def _frame(color: tuple[int, int, int], *, box: tuple[int, int, int, int, tuple[int, int, int]] | None = None) -> bytes:
@@ -203,6 +206,81 @@ class MediaSamplingTest(unittest.TestCase):
                         # Matroska stores a frame's time to the nearest millisecond.
                         self.assertFalse([s for s in screens if abs(s[0] - appears) > 1 and s[1] != (s[0] > appears)])
                         self.assertEqual({width for *_, width in screens}, {960})
+
+    def record(self, name, source, *encode, pixels=None):
+        if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+            self.skipTest("ffmpeg/ffprobe not installed")
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        path = Path(folder.name) / name
+        given = ("-f", "lavfi", "-i", source) if isinstance(source, str) else source
+        subprocess.run(["ffmpeg", "-v", "error", *given, *encode, str(path)], input=pixels, check=True)
+        return path
+
+    def test_a_scrub_reads_the_recording_and_not_the_frames_first_sampled_from_it(self):
+        # Blue is on screen from 1040 to 1080 ms, between two of the moments that delivery samples.
+        source = "color=red:s=64x64:r=25:d=2[r];color=blue:s=64x64:r=25:d=2[b];[r][b]overlay=enable='eq(n,26)'"
+        path = self.record("clip.mp4", source, "-pix_fmt", "yuv420p")
+        modalities = frozenset({"image"})
+        recordings = {}
+        video = MediaClip(kind="video", mime="video/mp4", data=path.read_bytes())
+        deliver(recordings, [video], strategy="even", max_frames=4, modalities=modalities, archive=lambda _: path)
+        for action, blue_expected in (
+            ({"at_ms": 1060}, True),
+            ({"start_ms": 1045, "end_ms": 1075}, True),
+            ({"start_ms": 1010, "end_ms": 1035}, False),
+        ):
+            with self.subTest(action):
+                screen = scrub_recording(recordings, action, modalities=modalities).screen
+                with Image.open(BytesIO(screen.data)) as im:
+                    red, _, blue = im.convert("RGB").getpixel((0, 0))
+                self.assertEqual(blue > red, blue_expected)
+                if "start_ms" in action:
+                    self.assertTrue(all(action["start_ms"] <= t < action["end_ms"] for t in screen.timestamps_ms))
+
+    def test_a_frame_of_a_dense_recording_fits_the_limit_that_ends_a_session(self):
+        for raw, kept, width, height in (("rgb48le", "gbrp10le", 960, 2600), ("rgb24", "gbrp", 960, 3400)):
+            with self.subTest(kept):
+                source = ("-f", "rawvideo", "-pix_fmt", raw, "-s", f"{width}x{height}", "-i", "pipe:0")
+                noise = os.urandom(width * height * (6 if raw == "rgb48le" else 3))
+                path = self.record("clip.mkv", source, "-c:v", "ffv1", "-pix_fmt", kept, pixels=noise)
+                for frame in (*extract_frames(path), extract_frame_at(path, 0)):
+                    self.assertLessEqual(len(frame.image), MAX_FILE_BYTES)
+
+    def test_reading_a_recording_leaves_the_input_of_its_host_alone(self):
+        # ffmpeg first looks at its input after half a second of work, so the recording is a long one.
+        path = self.record("clip.mp4", "testsrc2=s=1920x1080:r=30:d=60", "-preset", "ultrafast", "-pix_fmt", "yuv420p")
+        script = (
+            "import sys; from pathlib import Path; from truman.media import extract_frames;"
+            "print(len(extract_frames(Path(sys.argv[1]))), len(sys.stdin.read()))"
+        )
+        host = subprocess.run(
+            [sys.executable, "-c", script, str(path)], input="q" * 500, capture_output=True, text=True, check=True
+        )
+        self.assertEqual(host.stdout.split(), ["601", "500"])
+
+    def test_every_frame_is_read_at_the_rate_it_was_recorded(self):
+        for fps in (15, 24, 60, 144):
+            with self.subTest(fps=fps):
+                shade = "geq=lum='20+mod(N\\,16)*12':cb=128:cr=128"
+                path = self.record("clip.mkv", f"color=black:s=32x32:r={fps}:d=1,{shade}", "-c:v", "ffv1")
+                screens = [f.image for f in extract_frames(path, fps=fps)]
+                self.assertEqual(sum(a != b for a, b in itertools.pairwise(screens)), fps - 1)
+
+    def test_a_range_stops_before_its_end(self):
+        path = self.record("clip.mp4", "testsrc=s=64x64:r=30:d=1", "-pix_fmt", "yuv420p")
+        self.assertEqual([f.timestamp_ms for f in extract_frames(path, start_ms=0, end_ms=34)], [0])
+
+    def test_a_recording_that_changes_size_keeps_every_moment(self):
+        parts = [
+            self.record(f"{size}.ts", f"testsrc=s={size}:r=10:d=1", "-c:v", "libx264", "-pix_fmt", "yuv420p").read_bytes()
+            for size in ("320x240", "240x320")
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "both.ts"
+            path.write_bytes(b"".join(parts))
+            stamps = [f.timestamp_ms for f in extract_frames(path)]
+        self.assertEqual({b - a for a, b in itertools.pairwise(stamps)}, {100})
 
     def test_a_recording_without_a_stated_duration_is_measured(self):
         if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
