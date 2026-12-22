@@ -317,6 +317,18 @@ class Capacity(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(p2[1]["type"], "input_text")
 
+    def test_recorded_audio_that_cannot_be_delivered_stops_the_run(self):
+        import tempfile
+        from pathlib import Path
+
+        from truman.runtime import _hydrate_audio_outputs
+
+        with tempfile.TemporaryDirectory() as d:
+            lost = f"[Binary resource content (audio/wav, 6 bytes) saved to {Path(d) / 'lost.wav'}]"
+            body = {"input": [{"type": "function_call_output", "call_id": "c", "output": lost}]}
+            with self.assertRaises(RuntimeError):
+                _hydrate_audio_outputs(body, Path(d))
+
     async def test_opencode_mcp_audio_reaches_inference_as_input_audio(self):
         import base64
         import json
