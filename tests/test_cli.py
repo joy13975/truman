@@ -208,6 +208,8 @@ class Host(TestCase):
         self.assertIn("accessibility tree enabled", rev["access"])
         ran = json.loads(self.call("run", "fresh"))
         run_dir = Path(".truman/runs") / ran["id"]
+        (run_dir / "ses_1").mkdir()
+        (run_dir / "ses_1/screen-1.png").write_bytes(b"\x89PNG")
         (run_dir / "events.jsonl").write_text(
             "\n".join(
                 map(
@@ -228,3 +230,98 @@ class Host(TestCase):
     def test_non_tty_prepare_fails_loud_when_required_flags_missing(self):
         with self.assertRaises(SystemExit):
             self.call("prepare", "missing_flags")
+
+    def test_timeout_and_calls_flags_override_limits_and_reject_non_positive(self):
+        rev = json.loads(self.call("review", "spring", "--timeout", "90", "--calls", "12"))
+        self.assertEqual(rev["limits"]["timeout"], 90)
+        self.assertEqual(rev["limits"]["calls"], 12)
+        self.invoke.return_value = [dict(id="p1", snapshots=[], answers=["ok"], interview="")]
+        self.call("run", "spring", "--timeout", "95", "--calls", "15")
+        job = self.invoke.call_args.args[0]
+        self.assertEqual(job["timeout"], 95)
+        self.assertEqual(job["calls"], 15)
+        self.assertEqual(job["root_limits"]["timeout"], 95)
+        with self.assertRaises(SystemExit):
+            self.call("run", "spring", "--timeout", "0")
+
+    def test_report_provenance_tracks_overrides_and_filters_outside_screenshots(self):
+        self.invoke.return_value = [
+            dict(id="s1", stop_reason="voluntary", interrupted=False, snapshots=[], answers=["ok"], interview="")
+        ]
+        ran = json.loads(self.call("run", "spring"))
+        run_dir = Path(".truman/runs") / ran["id"]
+        (run_dir / "s1").mkdir()
+        (run_dir / "s1/screen-1.png").write_bytes(b"\x89PNG")
+        (run_dir / "events.jsonl").write_text(
+            "\n".join(
+                map(
+                    json.dumps,
+                    [
+                        dict(op="before", session="s1", step=1, action={"kind": "tap"}, intent="Tap"),
+                        dict(op="after", session="s1", step=1, text="ok", image="s1/screen-1.png"),
+                        dict(op="after", session="s1", step=2, text="ok", image="../outside.png"),
+                    ],
+                )
+            )
+        )
+        clean = json.loads(self.call("report", ran["id"]))
+        self.assertTrue(clean["provenance"]["allows_unaided_discovery"])
+        self.assertFalse(clean["provenance"]["host_override"])
+        self.assertEqual(clean["provenance"]["events_recorded"], 3)
+        self.assertEqual(len(clean["sessions"][0]["screenshots"]), 1)
+        self.assertIn(ran["id"], clean["provenance"]["citation"])
+
+        self.call("override", "spring", "--brief", "Tap Quote.", "--reason", "Test assisted usability")
+        assisted = json.loads(self.call("run", "spring"))
+        digest = json.loads(self.call("report", assisted["id"]))
+        self.assertTrue(digest["provenance"]["host_override"])
+        self.assertFalse(digest["provenance"]["allows_unaided_discovery"])
+
+    def test_sigterm_interrupts_run_cleanly_and_records_status(self):
+        import signal
+
+        def send_term(_job, _out):
+            os.kill(os.getpid(), signal.SIGTERM)
+
+        self.invoke.side_effect = send_term
+        with self.assertRaises(SystemExit) as exited:
+            self.call("run", "spring")
+        self.assertEqual(exited.exception.code, 130)
+        (attempt,) = Path(".truman/runs").iterdir()
+        saved = json.loads((attempt / "report.json").read_text())
+        self.assertEqual(saved["status"], "interrupted")
+
+    def test_prepare_does_not_require_docker_image_check(self):
+        with patch("truman.cli.image_checksum", side_effect=AssertionError("should not check docker")):
+            self.call("prepare", "spring")
+
+    def test_report_rejects_zero_action_unaided_discovery_and_missing_screenshots(self):
+        self.invoke.return_value = [
+            dict(id="s0", stop_reason="voluntary", interrupted=False, snapshots=[], answers=["done"], interview="")
+        ]
+        ran = json.loads(self.call("run", "spring"))
+        run_dir = Path(".truman/runs") / ran["id"]
+        # Zero actions and a non-existent screenshot path in events.jsonl
+        (run_dir / "events.jsonl").write_text(
+            json.dumps(dict(op="after", session="s0", step=1, text="ok", image="s0/missing.png")) + "\n"
+        )
+        digest = json.loads(self.call("report", ran["id"]))
+        self.assertFalse(digest["provenance"]["allows_unaided_discovery"])
+        self.assertIn("NO_ACTIONS", digest["provenance"]["citation"])
+        self.assertEqual(digest["sessions"][0]["screenshots"], [])
+
+    def test_report_orphan_before_without_after_cannot_satisfy_unaided_discovery(self):
+        self.invoke.return_value = [
+            dict(id="s_orphan", stop_reason="voluntary", interrupted=False, snapshots=[], answers=["done"], interview="")
+        ]
+        ran = json.loads(self.call("run", "spring"))
+        run_dir = Path(".truman/runs") / ran["id"]
+        (run_dir / "events.jsonl").write_text(
+            json.dumps(dict(op="before", session="s_orphan", step=1, action={"kind": "tap"}, intent="Tap")) + "\n"
+        )
+        digest = json.loads(self.call("report", ran["id"]))
+        self.assertFalse(digest["provenance"]["allows_unaided_discovery"])
+        self.assertIn("NO_ACTIONS", digest["provenance"]["citation"])
+
+
+

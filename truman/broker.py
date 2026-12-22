@@ -16,6 +16,10 @@ DEFAULT_EFFORT = "medium"
 DEFAULT_CONFIG_PATH = Path.home() / ".config/truman/config.json"
 
 
+def image_name() -> str:
+    return os.getenv("TRUMAN_IMAGE") or IMAGE
+
+
 def _load_config():
     path = Path(os.environ["TRUMAN_CONFIG"]) if os.getenv("TRUMAN_CONFIG") else DEFAULT_CONFIG_PATH
     if not path.is_file():
@@ -161,11 +165,24 @@ def invoke(job, out):
         job["op"] == "self" or plan.get("surface") in ("browser", "desktop", "ios")
     )
     out.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if job["op"] == "ask":
+        from truman.sdk import make_responses_ask
+
+        usage_log = []
+        ask = make_responses_ask(
+            endpoint=endpoint, api_key=key, model=model, effort=effort, usage_log=usage_log
+        )
+        result = ask(job["prompt"])
+        if usage_log:
+            with (out / "events.jsonl").open("a") as f:
+                for entry in usage_log:
+                    print(json.dumps(entry, ensure_ascii=False), file=f)
+        return result
     ios_broker = None
     if plan.get("surface") == "ios":
-        from truman.ios_broker import IOSBroker
+        from truman.ios_broker import _IOSBroker
 
-        ios_broker = IOSBroker(plan, out)
+        ios_broker = _IOSBroker(plan, out)
     name = "truman-" + uuid.uuid4().hex
     cmd = [
         "docker",
@@ -192,7 +209,7 @@ def invoke(job, out):
     ]
     for cap in ["KILL", "SETUID", "SETGID", "DAC_OVERRIDE", "CHOWN", "FOWNER"]:
         cmd.extend(["--cap-add", cap])
-    cmd.extend([IMAGE])
+    cmd.extend([image_name()])
     lock = threading.Lock()
     allowed = urlsplit(plan.get("url", ""))
     max_cost = job.get("max_cost")
@@ -306,49 +323,66 @@ def invoke(job, out):
     def answer(event):
         try:
             data = {"value": dispatch(event)}
-        except (ValueError, httpx.HTTPError, RuntimeError) as e:
-            data = {"error": str(e)}
-            record(data)
+        except Exception as e:
+            err = f"{type(e).__name__}: {e}"
+            if isinstance(e, subprocess.CalledProcessError) and e.stderr:
+                err = f"{err} ({e.stderr.strip()[:300]})"
+            data = {"error": err}
+            record(dict(op="error", request=event.get("id"), error=err))
         try:
             send(dict(data, id=event["id"]))
         except BrokenPipeError:
             record(dict(op="disconnected", request=event["id"]))
             raise
 
-    with (
-        (out / "runner.log").open("w") as log,
-        subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log) as p,
-        concurrent.futures.ThreadPoolExecutor(8) as pool,
-    ):
-        try:
-            send(job)
-            result = None
-            pending = []
-            for line in p.stdout:
-                e = json.loads(line)
-                if "id" in e:
-                    pending.append(pool.submit(answer, e))
-                elif e["op"] == "result":
-                    result = e["value"]
-                elif e["op"] == "file":
-                    target = (out / e["path"]).resolve()
-                    if not target.is_relative_to(out.resolve()):
-                        raise ValueError("Unsafe output")
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    target.write_bytes(base64.b64decode(e["data"]))
-                else:
-                    record(e)
-            if p.wait() or result is None:
-                raise RuntimeError(
-                    f"Run failed. See {out}/runner.log\n" + (out / "runner.log").read_text()[-900:]
-                )
-            for f in pending:
-                f.result()
-            record(dict(op="cleanup", container=name, removed=True))
-            return result
-        finally:
-            if ios_broker is not None:
-                ios_broker.close_all()
-            if p.poll() is None:
-                subprocess.run(["docker", "kill", name], stdout=log, timeout=15, check=False)
-                p.wait(timeout=15)
+    try:
+        with (
+            (out / "runner.log").open("w") as log,
+            subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log) as p,
+            concurrent.futures.ThreadPoolExecutor(8) as pool,
+        ):
+            try:
+                send(job)
+                result = None
+                pending = []
+                for line in p.stdout:
+                    e = json.loads(line)
+                    if "id" in e:
+                        pending.append(pool.submit(answer, e))
+                    elif e["op"] == "result":
+                        result = e["value"]
+                    elif e["op"] == "file":
+                        target = (out / e["path"]).resolve()
+                        if not target.is_relative_to(out.resolve()):
+                            raise ValueError("Unsafe output")
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        target.write_bytes(base64.b64decode(e["data"]))
+                    else:
+                        record(e)
+                if p.wait() or result is None:
+                    raise RuntimeError(
+                        f"Run failed. See {out}/runner.log\n" + (out / "runner.log").read_text()[-900:]
+                    )
+                for f in pending:
+                    f.result()
+                record(dict(op="cleanup", container=name, removed=True))
+                return result
+            finally:
+                if ios_broker is not None:
+                    ios_broker.begin_close()
+                if p.poll() is None:
+                    subprocess.run(
+                        ["docker", "kill", name],
+                        stdout=log,
+                        stderr=log,
+                        timeout=15,
+                        check=False,
+                    )
+                    try:
+                        p.wait(timeout=15)
+                    except subprocess.TimeoutExpired:
+                        p.kill()
+                        p.wait(timeout=5)
+    finally:
+        if ios_broker is not None:
+            ios_broker.close_all()

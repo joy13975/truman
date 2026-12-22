@@ -53,11 +53,7 @@ async def main():
         runtime = Runtime(link, job.get("slots", 1), job.get("calls", RUN_LIMITS["calls"]))
         runtime.owner = asyncio.current_task()
         await runtime.start(stack)
-        if job["op"] == "ask":
-            async with asyncio.timeout(timeout):
-                result = await runtime.ask(job["prompt"])
-        else:
-            result = await execute(job, runtime, stack, timeout=timeout)
+        result = await execute(job, runtime, stack, timeout=timeout)
         emit(
             "resources",
             peak_bytes=int(Path("/sys/fs/cgroup/memory.peak").read_text()),
@@ -302,6 +298,13 @@ async def experience(runtime, pool, slot, config, family=None, replay=None, role
                 interview = await runtime.prompt(sid, format_interview_prompt(config["questions"]))
             except RuntimeError as exc:
                 error = error or str(exc)
+            except asyncio.CancelledError:
+                if timed_out and timed_out.is_set():
+                    session.interrupted = True
+                    session.stop_reason = "timeout"
+                    emit("interrupted", session=sid, reason="Run timeout reached during interview")
+                else:
+                    raise
         result = dict(
             id=sid,
             seed=seed,
