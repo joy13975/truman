@@ -10,6 +10,7 @@ from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from pathlib import Path
 
 from .cli import RUN_LIMITS, SELF_LIMITS, access
+from .prepare import for_participant
 from .sdk import (
     build_participant_prompt,
     check_action,
@@ -388,7 +389,11 @@ async def execute(job, runtime, stack, timeout=None):
                 timed_out=timed_out,
             )
 
-    cases = job["cases"] if job["op"] == "self" else [job["review"]] * job["participants"]
+    cases = (
+        job["cases"]
+        if job["op"] == "self"
+        else [for_participant(job["review"], i) for i in range(job["participants"])]
+    )
     tasks = [asyncio.create_task(run(case)) for case in cases]
     if timeout is None:
         return list(await asyncio.gather(*tasks))

@@ -1,6 +1,7 @@
 """Truman: leak-free black-box QA runtime and pluggable Python library."""
 
 from .cli import build_report_digest
+from .feedback import analyze as analyze_feedback
 from .media import (
     SAMPLING_STRATEGIES,
     VALID_MODALITIES,
@@ -60,6 +61,7 @@ __all__ = [
     "MotorModel",
     "ResponsesExecutor",
     "SampledFrames",
+    "analyze_feedback",
     "build_participant_prompt",
     "build_report_digest",
     "challenge",

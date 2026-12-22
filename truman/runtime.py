@@ -27,15 +27,11 @@ def _match_audio_file(text: str, allowed_dir: Path) -> tuple[str, Path] | None:
     if not m:
         return None
     mime, raw_path = m.group(1).lower(), m.group(2).strip()
-    try:
-        resolved = Path(raw_path).resolve(strict=True)
-        root = allowed_dir.resolve()
-    except OSError:
+    resolved = Path(raw_path).resolve()
+    if not resolved.is_relative_to(allowed_dir.resolve()):
         return None
-    if not resolved.is_relative_to(root) or not resolved.is_file():
-        return None
-    if resolved.stat().st_size > _MAX_AUDIO_INLINE_BYTES:
-        return None
+    if not resolved.is_file() or resolved.stat().st_size > _MAX_AUDIO_INLINE_BYTES:
+        raise RuntimeError(f"Recorded audio cannot reach the participant: {resolved.name} is missing or too large")
     return mime, resolved
 
 
@@ -182,9 +178,9 @@ class Runtime:
                 self.failures[sid] = msg
                 return Response(msg, status_code=400)
             role = self.roles.get(sid, "participant")
-            _hydrate_audio_outputs(body, self.tool_output_dir)
             started = time.monotonic()
             try:
+                _hydrate_audio_outputs(body, self.tool_output_dir)
                 reply = await self.link.call("inference", body=body, session=sid, role=role)
             except RuntimeError as exc:
                 self.failures[sid] = str(exc)

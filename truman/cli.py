@@ -14,7 +14,14 @@ from pathlib import Path
 
 
 RUN_LIMITS = dict(timeout=420, calls=64, attempts=3)
+FEEDBACK_LIMITS = dict(timeout=1200, calls=96, attempts=3)
 SELF_LIMITS = dict(timeout=1200, calls=200, attempts=2)
+
+
+def limits_for(review, participants):
+    if review.get("mode") != "feedback":
+        return dict(RUN_LIMITS)
+    return dict(FEEDBACK_LIMITS, calls=FEEDBACK_LIMITS["calls"] * participants)
 
 
 def access(review):
@@ -81,7 +88,18 @@ def parser():
     prepare.add_argument("--question", help="Private investigation, including what you want to find out")
     prepare.add_argument("--situation", help="Draft of the user's ordinary need")
     prepare.add_argument("--audience", help="Intended users, preferences, experience and constraints")
+    prepare.add_argument(
+        "--mode",
+        choices=("qa", "feedback"),
+        help="qa checks intended behavior; feedback looks past it from one simulated person's need (default qa)",
+    )
+    prepare.add_argument("--profile", help="Reuse a saved profile by name")
     prepare.add_argument("--profile-name", help="Save or version the generated human profile under this name")
+    prepare.add_argument("--need", help="Feedback: what this person wants from life, never a product feature")
+    prepare.add_argument("--alternative", help="Feedback: what this person does about that need today")
+    prepare.add_argument("--needs", type=int, dest="need_count", help="Feedback: draft this many different needs")
+    prepare.add_argument("--intent", help="Feedback: what the product promises today (private)")
+    prepare.add_argument("--non-goals", help="Feedback: what the product deliberately leaves out (private)")
     prepare.add_argument("--interview", action="store_true", help="Ask for missing audience details")
     review = scenario(
         "review", "Show the proposed briefing, explanations and access without starting a session."
@@ -118,6 +136,8 @@ def parser():
     models.add_argument("--aa-version", help="Filter to one Artificial Analysis Intelligence Index version")
     rep = commands.add_parser("report", help="Print an agent-ready digest of a completed or interrupted run.")
     rep.add_argument("run_id", nargs="?", help="Run ID (default latest run in .truman/runs)")
+    fb = commands.add_parser("feedback", help="Turn finished feedback runs into qualified hypotheses.")
+    fb.add_argument("run_ids", nargs="+", help="Run IDs to read together")
     commands.add_parser("install-skills", help="Symlink Truman's portable skill into installed agent harnesses.")
     commands.add_parser("self-qa", help="Qualify Truman through a bounded exercise.")
     return app
@@ -290,6 +310,7 @@ def build_report_digest(runs_dir: Path, run_id: str | None = None) -> dict:
         "disclosure",
         "override_disclosure",
         "isolation_disclosures",
+        "qualification",
         "id",
         "status",
         "scenario",
@@ -311,6 +332,8 @@ def build_report_digest(runs_dir: Path, run_id: str | None = None) -> dict:
         if k in report:
             digest[k] = report[k]
     if sessions:
+        for session, user in zip(sessions, (report.get("qualification") or {}).get("simulated_users", []), strict=False):
+            session["simulated_user"] = {k: user[k] for k in ("profile", "scenario", "need", "alternative")}
         digest["sessions"] = sessions
     digest["evidence_dir"] = str(folder.resolve())
     return digest
@@ -401,9 +424,12 @@ def _dry_run_view(review, participants=1, slots=4):
     for k in (
         "disclosure",
         "override_disclosure",
+        "mode",
         "brief",
         "model_profile",
         "profile_version",
+        "needs",
+        "need_source",
         "rewrites",
         "surface",
         "participant",
@@ -415,11 +441,11 @@ def _dry_run_view(review, participants=1, slots=4):
     view.update(
         participants=participants,
         slots=slots,
-        limits=RUN_LIMITS,
+        limits=limits_for(review, participants),
         access=access(review),
         private={
             k: review[k]
-            for k in ("question", "followup", "questions", "conditions")
+            for k in ("question", "followup", "questions", "conditions", "intent", "non_goals")
             if k in review
         },
     )
@@ -470,13 +496,8 @@ def _chain_usage(runs_dir: Path, run_id: str) -> dict:
     )
 
 
-def reviewed(args, scenario):
-    from truman import broker, prepare
-
-    overlay = Path(".qa") / (name(scenario) + ".json")
-    saved = Path(".truman/reviews") / (scenario + ".json")
-    profiles = Path(".truman/profiles")
-    prep_usage = []
+def _asker(prep_usage):
+    from truman import broker
 
     def ask(prompt):
         prep_out = Path(".truman/preparation") / uuid.uuid4().hex
@@ -490,15 +511,32 @@ def reviewed(args, scenario):
                     prep_usage.append(ev)
         return res
 
+    return ask
+
+
+def reviewed(args, scenario):
+    from truman import prepare
+
+    overlay = Path(".qa") / (name(scenario) + ".json")
+    saved = Path(".truman/reviews") / (scenario + ".json")
+    profiles = Path(".truman/profiles")
+    prep_usage = []
+    ask = _asker(prep_usage)
+
     if args.command in ("prepare", "challenge"):
         build()
     if args.command == "prepare":
         print(prepare.PRINCIPLES, file=sys.stderr)
         source = load(overlay) if overlay.exists() else {}
         draft = dict(source)
-        for key in ("surface", "url", "file", "conditions", "participant", "question", "audience", "situation"):
+        for key in (
+            "surface", "url", "file", "conditions", "participant", "question", "audience", "situation",
+            "mode", "profile", "need", "alternative", "need_count", "intent", "non_goals",
+        ):
             if getattr(args, key, None):
                 draft[key] = getattr(args, key)
+        if getattr(args, "profile", None) and prepare.load_profile(args.profile, profiles) is None:
+            raise ValueError(f"No saved profile named {args.profile} in {profiles}")
         for flag in ("touch", "audio", "accessibility"):
             if getattr(args, flag, False):
                 draft[flag] = True
@@ -540,7 +578,7 @@ def reviewed(args, scenario):
             if not ios.get("app") and not ios.get("bundle_id"):
                 raise ValueError("iOS surface requires --app PATH or --bundle-id ID")
             draft["ios"] = ios
-        for field in ("question", "situation"):
+        for field in ("question", "situation", *(["intent"] if draft.get("mode") == "feedback" else [])):
             if not draft.get(field):
                 draft[field] = prompt_or_fail(f"--{field}", f"{field.capitalize()} ")
         needs_interview = draft.get("participant", "human") == "human" and (
@@ -552,8 +590,11 @@ def reviewed(args, scenario):
             draft = prepare.interview(draft, force=bool(args.interview))
         review = prepare.prepare(draft, ask, profile_store=profiles)
         if getattr(args, "profile_name", None) and review.get("model_profile"):
+            needs = review.get("needs") or [None]
+            if len(needs) > 1:
+                raise ValueError("A saved profile holds one need. Prepare with --needs 1 to save this person.")
             saved_profile = prepare.save_profile(
-                args.profile_name, review["model_profile"], review.get("audience"), profiles
+                args.profile_name, review["model_profile"], review.get("audience"), profiles, need=needs[0]
             )
             review["profile_version"] = {
                 "name": saved_profile["name"],
@@ -692,6 +733,20 @@ def host(args):
             )
         )
     runs = Path(".truman/runs")
+    if cmd == "feedback":
+        from truman.feedback import analyze
+
+        build()
+        usage = []
+        result = {
+            **analyze([runs / name(run_id) for run_id in args.run_ids], _asker(usage)),
+            "runs": args.run_ids,
+            "inference": _summarize_usage(usage),
+        }
+        path = Path(".truman/feedback") / (uuid.uuid4().hex + ".json")
+        save(path, result)
+        print(f"Saved {path}", file=sys.stderr, flush=True)
+        return show(result)
     out = runs / uuid.uuid4().hex
     report = dict(id=out.name, status="inconclusive")
     checker = None
@@ -756,9 +811,22 @@ def host(args):
             raise ValueError("Expected check to be an argv array")
         report.update(
             scenario=scenario,
-            mode="assisted" if disclosure else "targeted" if review.get("conditions") else "exploratory",
+            mode=(
+                "assisted"
+                if disclosure
+                else "feedback"
+                if review.get("mode") == "feedback"
+                else "targeted"
+                if review.get("conditions")
+                else "exploratory"
+            ),
         )
-        run_limits = dict(RUN_LIMITS)
+        if review.get("mode") == "feedback":
+            from truman.feedback import qualify
+
+            first = {k: report[k] for k in ("disclosure", "override_disclosure") if k in report}
+            report = {**first, "qualification": qualify(review, scenario, args.participants), **report}
+        run_limits = limits_for(review, args.participants)
         max_cost = getattr(args, "max_cost", None)
         if cmd == "restart":
             chain = _chain_usage(runs, args.run_id)
@@ -786,7 +854,7 @@ def host(args):
             report["attempt"] = chain["attempts"] + 1
             report["budget_remaining"] = dict(run_limits, max_cost=max_cost)
         else:
-            root_limits = dict(RUN_LIMITS, max_cost=max_cost)
+            root_limits = dict(run_limits, max_cost=max_cost)
             report["root_id"] = out.name
             report["attempt"] = 1
         job = dict(
@@ -817,6 +885,7 @@ def host(args):
             job.update(participants=1, replay=actions)
             review["seed"] = target["seed"]
             report.update(mode="replay", session=target["id"])
+            report.pop("qualification", None)
         if disclosure:
             _record_override_run(scenario, out.name)
     report["build"] = build()

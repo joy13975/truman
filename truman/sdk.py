@@ -28,6 +28,7 @@ from .media import (
     scrub_clip,
 )
 from .motor import MotorModel
+from .prepare import for_participant
 
 HUMAN_INSTRUCTIONS = (
     "Act as the person described below. Use only ordinary product interfaces. "
@@ -36,6 +37,11 @@ HUMAN_INSTRUCTIONS = (
     "Distinguish expectations, prior delays and progress. Include think_ms when considering a screen. "
     "Stop when satisfied or when alternatives outweigh continuing. "
     "Give a short first impression, result and any remaining uncertainty when done.\n"
+)
+
+NEED_INSTRUCTIONS = (
+    "\nWhat you want in your own life: {need}\nWhat you do about it today: {alternative}\n"
+    "You owe this product nothing. Use it for your own ends, and prefer what you do today whenever that serves you better."
 )
 
 AGENT_INSTRUCTIONS = (
@@ -97,6 +103,8 @@ def build_participant_prompt(review: dict[str, Any], device_instructions: str) -
     instructions = (
         HUMAN_INSTRUCTIONS + review["model_profile"] if human else AGENT_INSTRUCTIONS
     )
+    if review.get("need"):
+        instructions += NEED_INSTRUCTIONS.format(need=review["need"], alternative=review["alternative"])
     return "\n".join([instructions, device_instructions, review["brief"]])
 
 
@@ -1228,7 +1236,7 @@ async def run_study(
             return await _run_participant(
                 slot=idx,
                 seed=chosen_seeds[idx],
-                review=review,
+                review=for_participant(review, idx),
                 executor=executor,
                 device=device,
                 out_dir=out,
@@ -1273,6 +1281,10 @@ async def run_study(
         "timing": _summarize_timing(events),
         "elapsed_s": round(time.monotonic() - started, 3),
     }
+    if review.get("mode") == "feedback":
+        from .feedback import qualify
+
+        report = {"qualification": qualify(review, scenario, participants), **report}
     if review.get("disclosure"):
         report["disclosure"] = review["disclosure"]
     if review.get("override_disclosure"):
