@@ -12,6 +12,7 @@ from truman import (
     DeviceObservation,
     DeviceSession,
     Executor,
+    IOSDeviceAdapter,
     IsolationAttestation,
     IsolationError,
     ResponsesExecutor,
@@ -405,3 +406,73 @@ class SDKTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual([c["type"] for c in content], ["image", "text"])
                     self.assertTrue((Path(tmp) / "ses_mcp/screen-1.png").is_file())
             await dev.close()
+
+    async def test_ios_device_adapter_perturbs_path_and_closes_broker_in_run_study(self):
+        from unittest.mock import patch
+
+        broker_events = []
+        closed = []
+
+        class FakeBroker:
+            def __init__(self, review, out):
+                self.review = review
+                self.out = out
+
+            def handle(self, event):
+                broker_events.append(event)
+                sub = event["sub"]
+                if sub == "open":
+                    return {"width": 402, "height": 874, "scale": 3, "target": "simulator", "udid": "U-SIM"}
+                if sub == "act":
+                    return {
+                        "image": base64.b64encode(PNG).decode(),
+                        "width": 402,
+                        "height": 874,
+                        "a11y": None,
+                        "crashed": False,
+                    }
+                if sub == "snapshot":
+                    return {"Documents__state.txt": "saved"}
+                return {"closed": True}
+
+            def close_all(self):
+                closed.append(True)
+
+        class PathExecutor(Executor):
+            isolation = IsolationAttestation(fresh_session=True, scoped_tools=True)
+
+            async def run_turn(self, *, session_id, system, prompt, device, history, budget):
+                await device.use(
+                    {"kind": "path", "points": [[200, 170], [200, 210], [200, 260]], "ms": 420},
+                    "Pull down through handle",
+                    {"noticed": "handle", "belief": "pullable", "mood": "calm", "goal": "quote"},
+                )
+                return "Done"
+
+        review = {
+            "surface": "ios",
+            "participant": "human",
+            "model_profile": "Phone user.",
+            "brief": "Quote the selected text.",
+        }
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch("truman.ios_broker._IOSBroker", FakeBroker),
+        ):
+            report = await run_study(
+                review,
+                executor=PathExecutor(),
+                device_factory=lambda slot, _seed: IOSDeviceAdapter({"bundle_id": "com.example.app"}, slot=slot),
+                out_dir=Path(tmp) / "ios-run",
+                seeds=[99],
+            )
+            self.assertEqual(report["status"], "completed")
+            self.assertTrue(closed)
+            act_ev = next(e for e in broker_events if e["sub"] == "act")
+            self.assertEqual(act_ev["command"]["op"], "draw")
+            self.assertEqual(len(act_ev["command"]["points"]), 3)
+            self.assertNotEqual(act_ev["command"]["points"], [[200, 170], [200, 210], [200, 260]])
+            digest = build_report_digest(Path(tmp), "ios-run")
+            self.assertEqual(digest["provenance"]["participants"], 1)
+            self.assertEqual(digest["sessions"][0]["artifacts"], ["Documents__state.txt"])
+

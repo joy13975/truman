@@ -1,6 +1,7 @@
 """Host-side native iOS broker driving headless Simulators (or physical devices) via AXe and simctl."""
 
 import base64
+import fcntl
 import json
 import os
 import shlex
@@ -15,6 +16,12 @@ from contextlib import suppress
 from pathlib import Path
 
 DIAGNOSTIC_REPORTS = Path.home() / "Library" / "Logs" / "DiagnosticReports"
+DEFAULT_KEYBOARDS = ["en_US@sw=QWERTY;hw=Automatic"]
+
+
+def _cache_dir() -> Path:
+    raw = os.environ.get("TRUMAN_CACHE_DIR")
+    return Path(raw).expanduser() if raw else Path.home() / ".cache" / "truman"
 
 
 def _run(cmd, *, timeout=60, env=None, check=True):
@@ -85,6 +92,90 @@ def resolve_device_and_runtime(device_type: str, runtime_name: str | None = None
     return dt, rt
 
 
+def _simulator_state(udid: str) -> str | None:
+    res = _run(["xcrun", "simctl", "list", "-j", "devices"], check=False, timeout=20)
+    if res.returncode != 0:
+        return None
+    devices = json.loads(res.stdout).get("devices") or {}
+    for entries in devices.values():
+        for dev in entries:
+            if dev.get("udid") == udid:
+                return dev.get("state")
+    return None
+
+
+def _apply_base_defaults(udid: str, keyboards: list[str] | None = None):
+    for key in ("DidShowGestureKeyboardIntroduction", "DidShowContinuousPathIntroduction"):
+        _run(
+            ["xcrun", "simctl", "spawn", udid, "defaults", "write", "com.apple.keyboard.preferences", key, "-bool", "true"],
+            check=False,
+        )
+    _run(
+        ["xcrun", "simctl", "spawn", udid, "defaults", "write", "-g", "AppleKeyboards", "-array", *(keyboards or DEFAULT_KEYBOARDS)],
+        check=False,
+    )
+    _run(["xcrun", "simctl", "spawn", udid, "defaults", "write", "-g", "AppleLanguages", "-array", "en"], check=False)
+
+
+def ensure_cached_base_simulator(device_type: str, runtime_name: str | None = None) -> str:
+    """Return a clean shutdown base Simulator UDID for APFS cloning, creating it once per (device_type, runtime)."""
+    dt, rt = resolve_device_and_runtime(device_type, runtime_name)
+    key = f"{dt}::{rt}"
+    cache = _cache_dir()
+    cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+    index_path = cache / "ios-bases.json"
+    lock_path = cache / "ios-bases.lock"
+    with lock_path.open("a+") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            index = json.loads(index_path.read_text()) if index_path.is_file() else {}
+            existing = index.get(key)
+            if existing:
+                state = _simulator_state(existing)
+                if state == "Shutdown":
+                    return existing
+                if state == "Booted":
+                    _run(["xcrun", "simctl", "shutdown", existing], check=False, timeout=30)
+                    if _simulator_state(existing) == "Shutdown":
+                        return existing
+            name = f"truman-base-{uuid.uuid4().hex[:8]}"
+            udid = _run(["xcrun", "simctl", "create", name, dt, rt], timeout=60).stdout.strip()
+            try:
+                _run(["xcrun", "simctl", "boot", udid], timeout=60)
+                _run(["xcrun", "simctl", "bootstatus", udid, "-b"], timeout=120)
+                _apply_base_defaults(udid)
+                _run(["xcrun", "simctl", "shutdown", udid], timeout=30)
+            except BaseException:
+                _run(["xcrun", "simctl", "shutdown", udid], check=False, timeout=30)
+                _run(["xcrun", "simctl", "delete", udid], check=False, timeout=30)
+                raise
+            index[key] = udid
+            tmp = index_path.with_suffix("." + uuid.uuid4().hex)
+            tmp.write_text(json.dumps(index, indent=2))
+            tmp.replace(index_path)
+            return udid
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+
+def _terminate_hid_brokers(udid: str):
+    """Terminate any axe hid-broker daemon bound to this exact simulator UDID."""
+    res = _run(["ps", "-axo", "pid,command"], check=False, timeout=10)
+    if res.returncode != 0:
+        return
+    pids = []
+    for line in res.stdout.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) != 2 or not parts[0].isdigit():
+            continue
+        cmd = parts[1]
+        if "hid-broker" in cmd and "axe" in cmd and f"--udid {udid}" in cmd:
+            pids.append(int(parts[0]))
+    for pid in pids:
+        with suppress(ProcessLookupError, PermissionError):
+            os.kill(pid, signal.SIGTERM)
+
+
 class _AxeSession:
     def __init__(self, udid: str):
         self.udid = udid
@@ -95,11 +186,15 @@ class _AxeSession:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            start_new_session=True,
         )
-        ready = self._read_reply()
-        if ready.get("didError") or not (ready.get("data") or {}).get("result", {}).get("ready"):
+        try:
+            ready = self._read_reply()
+            if ready.get("didError") or not (ready.get("data") or {}).get("result", {}).get("ready"):
+                raise RuntimeError(f"axe serve failed to start for {udid}: {ready}")
+        except BaseException:
             self.close()
-            raise RuntimeError(f"axe serve failed to start for {udid}: {ready}")
+            raise
 
     def _read_reply(self) -> dict:
         line = self.proc.stdout.readline()
@@ -122,11 +217,18 @@ class _AxeSession:
             if self.proc.stdin:
                 self.proc.stdin.close()
         with suppress(subprocess.TimeoutExpired):
-            self.proc.wait(timeout=5)
+            self.proc.wait(timeout=4)
         if self.proc.poll() is None:
-            self.proc.kill()
+            with suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(self.proc.pid, signal.SIGTERM)
+            with suppress(subprocess.TimeoutExpired):
+                self.proc.wait(timeout=2)
+        if self.proc.poll() is None:
+            with suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(self.proc.pid, signal.SIGKILL)
             with suppress(subprocess.TimeoutExpired):
                 self.proc.wait(timeout=3)
+        _terminate_hid_brokers(self.udid)
 
 
 def format_axe_command(cmd: dict) -> str | None:
@@ -194,13 +296,15 @@ def _panel_points(displays_result: dict) -> tuple[int, int, float]:
     return round(w_px / scale), round(h_px / scale), scale
 
 
-class IOSBroker:
+class _IOSBroker:
     def __init__(self, review: dict, out: Path):
         self.review = review
         self.out = out
         self.ios = dict(review.get("ios") or {})
         self.target = self.ios.get("target", "simulator")
         self.slots = {}
+        self._active_udids: set[str] = set()
+        self._closing = False
         self.lock = threading.Lock()
         self.started_at = time.time()
         if self.target == "simulator":
@@ -212,31 +316,27 @@ class IOSBroker:
         else:
             raise ValueError(f"Unsupported iOS target: {self.target}")
 
-    def _create_simulator(self, slot: int) -> tuple[str, bool]:
-        if base_udid := self.ios.get("base_udid"):
-            name = f"truman-{self.out.name[:8]}-{slot}-{uuid.uuid4().hex[:4]}"
-            udid = _run(["xcrun", "simctl", "clone", base_udid, name], timeout=60).stdout.strip()
-            return udid, True
-        device_type = self.ios.get("device_type", "iPhone 17 Pro")
-        dt, rt = resolve_device_and_runtime(device_type, self.ios.get("runtime"))
+    def _create_simulator(self, slot: int) -> tuple[str, bool, bool]:
         name = f"truman-{self.out.name[:8]}-{slot}-{uuid.uuid4().hex[:4]}"
+        base_udid = self.ios.get("base_udid")
+        if base_udid:
+            udid = _run(["xcrun", "simctl", "clone", base_udid, name], timeout=60).stdout.strip()
+            return udid, True, False
+        device_type = self.ios.get("device_type", "iPhone 17 Pro")
+        runtime = self.ios.get("runtime")
+        if self.ios.get("cache_base", True):
+            cached = ensure_cached_base_simulator(device_type, runtime)
+            udid = _run(["xcrun", "simctl", "clone", cached, name], timeout=60).stdout.strip()
+            return udid, True, True
+        dt, rt = resolve_device_and_runtime(device_type, runtime)
         udid = _run(["xcrun", "simctl", "create", name, dt, rt], timeout=60).stdout.strip()
-        return udid, True
+        return udid, True, False
 
-    def _configure_simulator(self, udid: str, bundle_id: str):
+    def _configure_simulator(self, udid: str, bundle_id: str, *, from_cached_base: bool = False):
         _run(["xcrun", "simctl", "boot", udid], timeout=60)
         _run(["xcrun", "simctl", "bootstatus", udid, "-b"], timeout=120)
-        for key in ("DidShowGestureKeyboardIntroduction", "DidShowContinuousPathIntroduction"):
-            _run(
-                ["xcrun", "simctl", "spawn", udid, "defaults", "write", "com.apple.keyboard.preferences", key, "-bool", "true"],
-                check=False,
-            )
-        keyboards = self.ios.get("keyboards") or ["en_US@sw=QWERTY;hw=Automatic"]
-        _run(
-            ["xcrun", "simctl", "spawn", udid, "defaults", "write", "-g", "AppleKeyboards", "-array", *keyboards],
-            check=False,
-        )
-        _run(["xcrun", "simctl", "spawn", udid, "defaults", "write", "-g", "AppleLanguages", "-array", "en"], check=False)
+        if not from_cached_base or self.ios.get("keyboards"):
+            _apply_base_defaults(udid, self.ios.get("keyboards"))
         if appearance := self.ios.get("appearance"):
             _run(["xcrun", "simctl", "ui", udid, "appearance", appearance], check=False)
         for service, action in (self.ios.get("permissions") or {}).items():
@@ -301,14 +401,20 @@ class IOSBroker:
         if not bundle_id:
             raise ValueError("Specify ios.app or ios.bundle_id")
         if self.target == "simulator":
-            udid, owned = self._create_simulator(slot)
+            with self.lock:
+                if self._closing:
+                    raise RuntimeError("iOS broker is closing")
+            udid, owned, from_cached_base = self._create_simulator(slot)
+            with self.lock:
+                self._active_udids.add(udid)
+            axe_session = None
+            video_proc = None
             try:
-                self._configure_simulator(udid, bundle_id)
+                self._configure_simulator(udid, bundle_id, from_cached_base=from_cached_base)
                 pid = self._launch_app(udid, app_path, bundle_id)
                 axe_session = _AxeSession(udid)
                 displays = axe_session.run("displays --verbose")
                 width, height, scale = _panel_points(displays)
-                video_proc = None
                 if self.ios.get("record_video"):
                     video_path = self.out / f"ios-slot-{slot}.mp4"
                     video_proc = subprocess.Popen(
@@ -316,9 +422,20 @@ class IOSBroker:
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                     )
+                with self.lock:
+                    if self._closing:
+                        raise RuntimeError("iOS broker is closing")
             except BaseException:
+                if video_proc and video_proc.poll() is None:
+                    with suppress(OSError):
+                        video_proc.send_signal(signal.SIGINT)
+                if axe_session:
+                    axe_session.close()
                 _run(["xcrun", "simctl", "shutdown", udid], check=False, timeout=30)
                 _run(["xcrun", "simctl", "delete", udid], check=False, timeout=30)
+                _terminate_hid_brokers(udid)
+                with self.lock:
+                    self._active_udids.discard(udid)
                 raise
         else:
             udid = self.ios["udid"]
@@ -433,6 +550,13 @@ class IOSBroker:
             if state.get("owned"):
                 _run(["xcrun", "simctl", "shutdown", state["udid"]], check=False, timeout=30)
                 _run(["xcrun", "simctl", "delete", state["udid"]], check=False, timeout=30)
+                with self.lock:
+                    self._active_udids.discard(state["udid"])
+        _terminate_hid_brokers(state["udid"])
+
+    def begin_close(self):
+        with self.lock:
+            self._closing = True
 
     def handle(self, event: dict):
         sub = event["sub"]
@@ -449,6 +573,23 @@ class IOSBroker:
 
     def close_all(self):
         with self.lock:
+            self._closing = True
             slots = list(self.slots.keys())
         for slot in slots:
             self._close(slot)
+        with self.lock:
+            stray = list(self._active_udids)
+            self._active_udids.clear()
+        for udid in stray:
+            _run(["xcrun", "simctl", "shutdown", udid], check=False, timeout=30)
+            _run(["xcrun", "simctl", "delete", udid], check=False, timeout=30)
+            _terminate_hid_brokers(udid)
+
+
+def __getattr__(name: str):
+    if name == "IOSBroker":
+        raise ImportError(
+            "IOSBroker is private to Truman's host broker and cannot be imported directly. "
+            "Use `truman run --surface ios` or `truman.IOSDeviceAdapter` inside `truman.run_study()` / `truman.replay_study()`."
+        )
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

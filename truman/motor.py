@@ -43,6 +43,22 @@ class MotorModel:
             pts.append([x, y])
         return pts
 
+    def path_points(self, points) -> list[list[int]]:
+        if not isinstance(points, (list, tuple)) or not 2 <= len(points) <= 1000:
+            raise ValueError("Path requires 2–1000 [x, y] points")
+        drift_x = self.bias[0] + self.rng.gauss(0, self.sigma * 0.6)
+        drift_y = self.bias[1] + self.rng.gauss(0, self.sigma * 0.6)
+        out: list[list[int]] = []
+        for point in points:
+            if not isinstance(point, (list, tuple)) or len(point) != 2:
+                raise ValueError("Each path point must be [x, y]")
+            x, y = self.clamp(
+                float(point[0]) + drift_x + self.rng.gauss(0, self.sigma * 0.4),
+                float(point[1]) + drift_y + self.rng.gauss(0, self.sigma * 0.4),
+            )
+            out.append([x, y])
+        return out
+
     def tap_ms(self) -> int:
         return round(self.rng.uniform(65, 105))
 

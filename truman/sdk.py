@@ -179,6 +179,119 @@ class Device(ABC):
         return None
 
 
+class IOSDeviceAdapter(Device):
+    """SDK Device adapter driving native iOS via Truman's private host broker under DeviceSession."""
+
+    def __init__(
+        self,
+        ios: dict[str, Any],
+        *,
+        accessibility: bool = False,
+        out_dir: Path | None = None,
+        slot: int = 0,
+    ):
+        from .ios_device import ios_instructions
+
+        self._ios = dict(ios)
+        self._accessibility = bool(accessibility)
+        self.instructions = ios_instructions(self._accessibility)
+        self.viewport = (402, 874)
+        self.brokered_scope = self._ios.get("target", "simulator") == "simulator"
+        self._out_dir = Path(out_dir) if out_dir is not None else None
+        self._slot = slot
+        self._sid = f"ios-{slot}"
+        self._broker: Any = None
+        self._step = 0
+        self._width, self._height = self.viewport
+        self._target = self._ios.get("target", "simulator")
+        self._tmpdir: Any = None
+
+    def _bind_run_context(self, out_dir: Path, slot: int, sid: str) -> None:
+        if self._out_dir is None:
+            self._out_dir = out_dir
+        self._slot = slot
+        self._sid = sid
+
+    async def open(self) -> None:
+        import tempfile
+
+        from .ios_broker import _IOSBroker
+
+        if self._out_dir is None:
+            self._tmpdir = tempfile.TemporaryDirectory(prefix="truman-ios-")
+            out = Path(self._tmpdir.name)
+        else:
+            out = self._out_dir
+            out.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self._broker = _IOSBroker({"surface": "ios", "ios": self._ios}, out)
+        try:
+            info = await asyncio.to_thread(self._broker.handle, {"sub": "open", "slot": self._slot})
+        except BaseException:
+            await self.close()
+            raise
+        self._width = int(info["width"])
+        self._height = int(info["height"])
+        self.viewport = (self._width, self._height)
+        self._target = info.get("target", self._target)
+
+    async def act(self, command: dict[str, Any]) -> DeviceObservation:
+        from .ios_device import (
+            IOS_CLOCK_DISTORTION,
+            IOS_SIMULATOR_EMULATION_LIMIT,
+            action_to_broker_command,
+        )
+
+        if self._broker is None:
+            raise RuntimeError("IOSDeviceAdapter is not open")
+        self._step += 1
+        delivered, _, _ = action_to_broker_command(
+            command,
+            accessibility=self._accessibility,
+            width=self._width,
+            height=self._height,
+        )
+        reply = await asyncio.to_thread(
+            self._broker.handle,
+            {"sub": "act", "slot": self._slot, "step": self._step, "command": delivered},
+        )
+        if "width" in reply and "height" in reply:
+            self._width = int(reply["width"])
+            self._height = int(reply["height"])
+            self.viewport = (self._width, self._height)
+        crashed = bool(reply.get("crashed", False))
+        info = f"iOS {self._width}x{self._height}pt ({self._target})"
+        if reply.get("a11y"):
+            info += "\n" + reply["a11y"]
+        if crashed:
+            info += " [App process exited unexpectedly]"
+        return DeviceObservation(
+            text=info,
+            image=base64.b64decode(reply["image"]),
+            width=self._width,
+            height=self._height,
+            crashed=crashed,
+            clock_distortion=IOS_CLOCK_DISTORTION,
+            emulation_limit=IOS_SIMULATOR_EMULATION_LIMIT if self._target == "simulator" else None,
+        )
+
+    async def capture(self, stage: int) -> dict[str, bytes | str]:
+        if self._broker is None:
+            return {}
+        return await asyncio.to_thread(
+            self._broker.handle,
+            {"sub": "snapshot", "slot": self._slot, "session": self._sid, "stage": stage},
+        )
+
+    async def close(self) -> None:
+        broker = self._broker
+        self._broker = None
+        if broker is not None:
+            await asyncio.to_thread(broker.close_all)
+        if self._tmpdir is not None:
+            self._tmpdir.cleanup()
+            self._tmpdir = None
+
+
 class DeviceSession:
     def __init__(
         self,
@@ -221,6 +334,14 @@ class DeviceSession:
             return dict(action), 0, 0
         delivered = dict(action)
         gesture_ms = 0
+        if kind == "path":
+            dur_ms = int(action.get("ms", 600))
+            if not 50 <= dur_ms <= 30000:
+                raise ValueError("Path ms must be 50–30000")
+            delivered["points"] = self.motor.path_points(action.get("points"))
+            gesture_ms = self.motor.jitter_ms(dur_ms, low=50, high=30000)
+            delivered["ms"] = gesture_ms
+            return delivered, gesture_ms, 0
         if "x" in action and "y" in action:
             x, y = self.motor.aim(action["x"], action["y"])
             delivered["x"], delivered["y"] = x, y
@@ -255,6 +376,7 @@ class DeviceSession:
                 if "dx" in action:
                     delivered["dx"] = self.motor.scroll_delta(action["dx"])
                 gesture_ms = self.motor.scroll_ms()
+                delivered["duration_ms"] = gesture_ms
         return delivered, gesture_ms, 0
 
     def _save_file(self, rel_path: str, data: bytes) -> None:
@@ -713,6 +835,8 @@ async def _run_participant(
             )
     sid = "ses_" + uuid.uuid4().hex[:24]
     human = review.get("participant", "human") == "human"
+    if hasattr(device, "_bind_run_context"):
+        device._bind_run_context(out_dir, slot, sid)
     dev_session = DeviceSession(
         sid,
         device,

@@ -5,6 +5,7 @@ import fnmatch
 import hashlib
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -82,6 +83,8 @@ def parser():
     )
     review.add_argument("--participants", type=int, default=1)
     review.add_argument("--slots", type=int, default=None)
+    review.add_argument("--timeout", type=int, default=None, help="Wall-clock timeout in seconds")
+    review.add_argument("--calls", type=int, default=None, help="Max inference calls for the run chain")
     challenge = scenario("challenge", "Ask for reconsideration of a rewrite.")
     challenge.add_argument("--evidence", required=True)
     override = scenario("override", "Replace a briefing with disclosed assistance.")
@@ -91,6 +94,8 @@ def parser():
     run = scenario("run", "Accept the reviewed briefing and collect fresh evidence.")
     run.add_argument("--participants", type=int, default=1)
     run.add_argument("--slots", type=int, default=None)
+    run.add_argument("--timeout", type=int, default=None, help="Wall-clock timeout in seconds")
+    run.add_argument("--calls", type=int, default=None, help="Max inference calls for the run chain")
     run.add_argument("--max-cost", type=float, default=None, help="Optional USD spend ceiling for root chain")
     for name, summary in [
         ("restart", "Start a fresh attempt linked to an earlier run."),
@@ -219,17 +224,27 @@ def build_report_digest(runs_dir: Path, run_id: str | None = None) -> dict:
     report = load(folder / "report.json")
     events_path = folder / "events.jsonl"
     by_session = {}
+    events_count = 0
     if events_path.is_file():
         for line in events_path.read_text().splitlines():
+            if not line.strip():
+                continue
             ev = json.loads(line)
+            events_count += 1
             sid = ev.get("session")
             if sid:
                 by_session.setdefault(sid, []).append(ev)
+    folder_resolved = folder.resolve()
     sessions = []
     for p in report.get("results", []):
         sid = p.get("id")
         trace = by_session.get(sid, [])
-        screens = [str((folder / e["image"]).resolve()) for e in trace if e.get("op") == "after" and e.get("image")]
+        screens = []
+        for e in trace:
+            if e.get("op") == "after" and e.get("image"):
+                cand = (folder / e["image"]).resolve()
+                if cand.is_relative_to(folder_resolved):
+                    screens.append(str(cand))
         actions = [
             {
                 "step": e.get("step"),
@@ -284,12 +299,61 @@ def build_report_digest(runs_dir: Path, run_id: str | None = None) -> dict:
             digest[k] = report[k]
     if sessions:
         digest["sessions"] = sessions
-    digest["evidence_dir"] = str(folder.resolve())
+    host_override = bool(report.get("disclosure") or report.get("override_disclosure"))
+    unisolated = bool(report.get("isolation_disclosures"))
+    mode = report.get("mode", "unknown")
+    status = report.get("status", "inconclusive")
+    allows_unaided_discovery = (
+        mode in ("exploratory", "targeted", "library")
+        and status == "completed"
+        and not host_override
+        and not unisolated
+        and bool(sessions)
+        and all(not s.get("interrupted") for s in sessions)
+    )
+    session_summary = (
+        ", ".join(
+            f"{s['id'] or 'unassigned'}:{s.get('stop_reason') or 'unknown'}({s['action_count']}a)"
+            for s in sessions
+        )
+        or "none"
+    )
+    flags = [
+        flag
+        for flag, active in (("HOST_OVERRIDE", host_override), ("UNISOLATED", unisolated))
+        if active
+    ]
+    run_key = report.get("id", folder.name)
+    digest["provenance"] = {
+        "run_id": run_key,
+        "scenario": report.get("scenario"),
+        "mode": mode,
+        "status": status,
+        "participants": len(sessions),
+        "sessions": [
+            {
+                "id": s["id"],
+                "stop_reason": s.get("stop_reason"),
+                "action_count": s["action_count"],
+                "interrupted": s.get("interrupted", False),
+            }
+            for s in sessions
+        ],
+        "events_recorded": events_count,
+        "host_override": host_override,
+        "unisolated": unisolated,
+        "allows_unaided_discovery": allows_unaided_discovery,
+        "citation": (
+            f"truman:{run_key} | mode={mode} | status={status} "
+            f"| sessions={session_summary} | flags={','.join(flags) if flags else 'clean'}"
+        ),
+    }
+    digest["evidence_dir"] = str(folder_resolved)
     return digest
 
 
 def image_checksum():
-    from truman.broker import IMAGE
+    from truman.broker import image_name
 
     return subprocess.check_output(
         [
@@ -302,7 +366,7 @@ def image_checksum():
             "never",
             "--entrypoint",
             "python",
-            IMAGE,
+            image_name(),
             "-c",
             "from truman.cli import checksum; print(checksum())",
         ],
@@ -368,7 +432,7 @@ def _summarize_timing(events):
     )
 
 
-def _dry_run_view(review, participants=1, slots=4):
+def _dry_run_view(review, participants=1, slots=4, limits=None):
     view = {}
     for k in (
         "disclosure",
@@ -387,7 +451,7 @@ def _dry_run_view(review, participants=1, slots=4):
     view.update(
         participants=participants,
         slots=slots,
-        limits=RUN_LIMITS,
+        limits=dict(limits or RUN_LIMITS),
         access=access(review),
         private={
             k: review[k]
@@ -462,8 +526,6 @@ def reviewed(args, scenario):
                     prep_usage.append(ev)
         return res
 
-    if args.command in ("prepare", "challenge"):
-        build()
     if args.command == "prepare":
         print(prepare.PRINCIPLES, file=sys.stderr)
         source = load(overlay) if overlay.exists() else {}
@@ -702,6 +764,15 @@ def host(args):
                 od["affected_runs"] = [*prior_runs, out.name] if cmd in ("run", "restart", "replay") else prior_runs
                 prefix["override_disclosure"] = od
             report = {**prefix, **report}
+        effective_limits = dict(RUN_LIMITS)
+        if getattr(args, "timeout", None) is not None:
+            if args.timeout <= 0:
+                raise ValueError("--timeout must be a positive integer")
+            effective_limits["timeout"] = args.timeout
+        if getattr(args, "calls", None) is not None:
+            if args.calls <= 0:
+                raise ValueError("--calls must be a positive integer")
+            effective_limits["calls"] = args.calls
         default_slots = 1 if review["surface"] == "ios" else 4
         if cmd not in ("run", "restart", "replay"):
             return show(
@@ -709,6 +780,7 @@ def host(args):
                     review,
                     participants=getattr(args, "participants", 1),
                     slots=getattr(args, "slots", None) or default_slots,
+                    limits=effective_limits,
                 )
             )
         if getattr(args, "slots", None) is None:
@@ -730,7 +802,7 @@ def host(args):
             scenario=scenario,
             mode="assisted" if disclosure else "targeted" if review.get("conditions") else "exploratory",
         )
-        run_limits = dict(RUN_LIMITS)
+        run_limits = dict(effective_limits)
         max_cost = getattr(args, "max_cost", None)
         if cmd == "restart":
             chain = _chain_usage(runs, args.run_id)
@@ -758,7 +830,7 @@ def host(args):
             report["attempt"] = chain["attempts"] + 1
             report["budget_remaining"] = dict(run_limits, max_cost=max_cost)
         else:
-            root_limits = dict(RUN_LIMITS, max_cost=max_cost)
+            root_limits = dict(effective_limits, max_cost=max_cost)
             report["root_id"] = out.name
             report["attempt"] = 1
         job = dict(
@@ -796,10 +868,20 @@ def host(args):
     execute(job, out, report, checker, prep_usage=prep_usage)
 
 
+def _raise_interrupt(_signum, _frame):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    raise KeyboardInterrupt()
+
+
 def main(argv=None):
     app = parser()
     args = app.parse_args(argv)
     path = Path.home() / ".truman.sock"
+    prev_term = None
+    try:
+        prev_term = signal.signal(signal.SIGTERM, _raise_interrupt)
+    except ValueError:
+        prev_term = None
     try:
         if path.exists():
             return client(path, args)
@@ -808,6 +890,9 @@ def main(argv=None):
         app.exit(130, "Interrupted. Any captured evidence has been retained.\n")
     except (OSError, ValueError, RuntimeError, EOFError, subprocess.SubprocessError) as exc:
         app.exit(1, f"truman: {exc}\n")
+    finally:
+        if prev_term is not None:
+            signal.signal(signal.SIGTERM, prev_term)
 
 
 if __name__ == "__main__":

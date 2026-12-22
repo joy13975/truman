@@ -204,3 +204,31 @@ print(json.dumps({"op": "result", "value": [r1, r2]}), flush=True)
         self.assertEqual(calls, 1)
         self.assertIn("value", r1)
         self.assertIn("cost budget exhausted", r2["error"])
+
+    def test_ask_runs_on_host_without_docker_and_records_usage(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        import httpx
+        from truman.broker import invoke
+
+        sse = (
+            b'data: {"type":"response.completed","response":{"model":"m1","usage":{"total_tokens":55},'
+            b'"output":[{"type":"message","content":[{"type":"output_text","text":"{\\"brief\\":\\"Ready\\"}"}]}]}}\n\n'
+        )
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch("truman.broker.provider", return_value=("http://fake", "tok", "m1", "medium")),
+            patch("truman.broker.subprocess.Popen", side_effect=AssertionError("docker should not launch")),
+            patch(
+                "truman.sdk.httpx.post",
+                return_value=httpx.Response(200, content=sse, request=httpx.Request("POST", "http://fake/responses")),
+            ),
+        ):
+            res = invoke({"op": "ask", "prompt": "Review this"}, Path(folder))
+            events = [json.loads(line) for line in (Path(folder) / "events.jsonl").read_text().splitlines()]
+        self.assertEqual(res, {"brief": "Ready"})
+        self.assertEqual(events[0]["role"], "review")
+        self.assertEqual(events[0]["usage"]["total_tokens"], 55)
+
