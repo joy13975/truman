@@ -15,6 +15,7 @@ from truman import (
     DeviceSession,
     Executor,
     FrameSample,
+    IOSDeviceAdapter,
     IsolationAttestation,
     IsolationError,
     MediaClip,
@@ -736,3 +737,211 @@ class SDKTest(unittest.IsolatedAsyncioTestCase):
             finally:
                 server.close()
                 await server.wait_closed()
+
+    async def test_ios_device_adapter_perturbs_path_and_closes_broker_in_run_study(self):
+        from unittest.mock import patch
+
+        broker_events = []
+        closed = []
+
+        class FakeBroker:
+            def __init__(self, review, out):
+                self.review = review
+                self.out = out
+
+            def handle(self, event):
+                broker_events.append(event)
+                sub = event["sub"]
+                if sub == "open":
+                    return {"width": 402, "height": 874, "scale": 3, "target": "simulator", "udid": "U-SIM"}
+                if sub == "act":
+                    return {
+                        "image": base64.b64encode(PNG).decode(),
+                        "width": 402,
+                        "height": 874,
+                        "a11y": None,
+                        "crashed": False,
+                    }
+                if sub == "snapshot":
+                    return {"Documents__state.txt": "saved"}
+                return {"closed": True}
+
+            def close_all(self):
+                closed.append(True)
+
+        class PathExecutor(Executor):
+            isolation = IsolationAttestation(fresh_session=True, scoped_tools=True)
+
+            async def run_turn(self, *, session_id, system, prompt, device, history, budget):
+                await device.use(
+                    {"kind": "path", "points": [[200, 170], [200, 210], [200, 260]], "ms": 420},
+                    "Pull down through handle",
+                    {"noticed": "handle", "belief": "pullable", "mood": "calm", "goal": "quote"},
+                )
+                return "Done"
+
+        review = {
+            "surface": "ios",
+            "participant": "human",
+            "model_profile": "Phone user.",
+            "brief": "Quote the selected text.",
+        }
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch("truman.ios_broker._IOSBroker", FakeBroker),
+        ):
+            report = await run_study(
+                review,
+                executor=PathExecutor(),
+                device_factory=lambda slot, _seed: IOSDeviceAdapter({"bundle_id": "com.example.app"}, slot=slot),
+                out_dir=Path(tmp) / "ios-run",
+                seeds=[99],
+            )
+            self.assertEqual(report["status"], "completed")
+            self.assertTrue(closed)
+            act_ev = next(e for e in broker_events if e["sub"] == "act")
+            self.assertEqual(act_ev["command"]["op"], "draw")
+            self.assertEqual(len(act_ev["command"]["points"]), 3)
+            self.assertNotEqual(act_ev["command"]["points"], [[200, 170], [200, 210], [200, 260]])
+            digest = build_report_digest(Path(tmp), "ios-run")
+            self.assertEqual(digest["provenance"]["participants"], 1)
+            self.assertEqual(digest["sessions"][0]["artifacts"], ["Documents__state.txt"])
+
+    async def test_first_action_uses_opened_viewport_not_stale_placeholder(self):
+        from unittest.mock import patch
+
+        broker_events = []
+
+        class LargeDisplayBroker:
+            def __init__(self, review, out):
+                pass
+
+            def handle(self, event):
+                broker_events.append(event)
+                sub = event["sub"]
+                if sub == "open":
+                    return {"width": 1024, "height": 1366, "scale": 2, "target": "simulator", "udid": "U-IPAD"}
+                if sub == "act":
+                    return {
+                        "image": base64.b64encode(PNG).decode(),
+                        "width": 1024,
+                        "height": 1366,
+                        "a11y": None,
+                        "crashed": False,
+                    }
+                if sub == "snapshot":
+                    return {}
+                return {"closed": True}
+
+            def close_all(self):
+                pass
+
+        class TapFarCornerExecutor(Executor):
+            isolation = IsolationAttestation(fresh_session=True, scoped_tools=True)
+
+            async def run_turn(self, *, session_id, system, prompt, device, history, budget):
+                await device.use(
+                    {"kind": "tap", "x": 900, "y": 1200},
+                    "Tap lower-right button on iPad",
+                    {"noticed": "button", "belief": "tappable", "mood": "calm", "goal": "tap"},
+                )
+                return "Tapped"
+
+        review = {
+            "surface": "ios",
+            "participant": "human",
+            "model_profile": "iPad user.",
+            "brief": "Tap the button.",
+        }
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch("truman.ios_broker._IOSBroker", LargeDisplayBroker),
+        ):
+            await run_study(
+                review,
+                executor=TapFarCornerExecutor(),
+                device_factory=lambda slot, _seed: IOSDeviceAdapter({"bundle_id": "com.example.app"}, slot=slot),
+                out_dir=Path(tmp) / "ipad-run",
+                seeds=[42],
+            )
+            act_ev = next(e for e in broker_events if e["sub"] == "act")
+            self.assertGreater(act_ev["command"]["x"], 800)
+            self.assertGreater(act_ev["command"]["y"], 1100)
+
+    def test_scroll_and_gesture_perturbation_identical_between_sdk_and_ios_device(self):
+        from truman.ios_device import action_to_broker_command, build_ios_command
+        from truman.motor import MotorModel
+
+        seq = [
+            {"kind": "scroll", "x": 200, "y": 400, "dy": 250},
+            {"kind": "tap", "x": 150, "y": 300},
+            {"kind": "gesture", "name": "pinch", "x": 200, "y": 400, "scale": 2.0, "duration": 0.6},
+            {"kind": "drag", "x": 50, "y": 500, "to_x": 300, "to_y": 200, "ms": 400},
+        ]
+
+        cli_motor = MotorModel(42, 402, 874)
+        cli_results = [build_ios_command(a, cli_motor, False) for a in seq]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dev = _RecordingDevice(brokered_scope=True)
+            dev.viewport = (402, 874)
+            session = DeviceSession("s1", dev, seed=42, human=False, out_dir=Path(tmp), emit=lambda _e: None)
+            sdk_results = []
+            for a in seq:
+                perturbed, gesture_ms, wait_ms = session._perturb(a)
+                broker_cmd, _, _ = action_to_broker_command(perturbed, accessibility=False, width=402, height=874)
+                sdk_results.append((broker_cmd, gesture_ms, wait_ms))
+
+        self.assertEqual(cli_results, sdk_results)
+
+    async def test_rejected_malformed_actions_never_emit_before_or_satisfy_unaided_discovery(self):
+        class MalformedOnlyExecutor(Executor):
+            isolation = IsolationAttestation(fresh_session=True, scoped_tools=True)
+
+            async def run_turn(self, *, session_id, system, prompt, device, history, budget):
+                with self.assertRaises_cm(ValueError):
+                    await device.use(
+                        {"kind": "tap", "x": None, "y": 200},
+                        "Tap invalid point",
+                        {"noticed": "btn", "belief": "ready", "mood": "calm", "goal": "tap"},
+                    )
+                return "Done"
+
+            def __init__(self, assert_raises_cm):
+                self.assertRaises_cm = assert_raises_cm
+
+        review = {
+            "surface": "custom",
+            "participant": "human",
+            "model_profile": "Test user.",
+            "brief": "Tap the button.",
+        }
+        created = []
+
+        def factory(_slot, _seed):
+            dev = _RecordingDevice(brokered_scope=True)
+            created.append(dev)
+            return dev
+
+        with tempfile.TemporaryDirectory() as tmp:
+            runs = Path(tmp)
+            await run_study(
+                review,
+                executor=MalformedOnlyExecutor(self.assertRaises),
+                device_factory=factory,
+                out_dir=runs / "malformed",
+                seeds=[11],
+            )
+            self.assertEqual(created[0].commands, [])
+            events = [
+                json.loads(line)
+                for line in (runs / "malformed" / "events.jsonl").read_text().splitlines()
+                if line.strip()
+            ]
+            self.assertEqual([e for e in events if e.get("op") == "before"], [])
+            self.assertEqual([e for e in events if e.get("op") == "after"], [])
+            digest = build_report_digest(runs, "malformed")
+            self.assertEqual(digest["sessions"][0]["action_count"], 0)
+            self.assertFalse(digest["provenance"]["allows_unaided_discovery"])
+            self.assertIn("NO_ACTIONS", digest["provenance"]["citation"])
+            self.assertIsNone(digest["sessions"][0]["final_state"])
