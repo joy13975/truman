@@ -54,6 +54,7 @@ def qualify(review, scenario, participants):
             "It is a hypothesis about the product, not an objective finding, and counts are not prevalence."
         ),
         "cannot_establish": CANNOT_ESTABLISH,
+        "next": "These are raw sessions. Run `truman feedback <run id>` to check and sort them before reporting any.",
         "simulated_users": [
             {
                 "scenario": scenario,
