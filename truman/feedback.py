@@ -123,23 +123,28 @@ def _load(folder):
 
 
 def _check_finding(raw):
-    """Refuse a finding with any field that is missing, blank or of the wrong type."""
+    """Return only what was checked. Refuse any field that is missing, blank or of the wrong type."""
     if not isinstance(raw, dict):
         raise ValueError("a finding is not an object")
-    if _text(raw.get("kind"), "kind") not in KINDS:
-        raise ValueError(f"unknown kind {raw['kind']}")
-    for field in ("observation", "unmet_need", "disproof", *(["direction"] if raw["kind"] == "beyond" else [])):
-        _text(raw.get(field), field)
+    kind = _text(raw.get("kind"), "kind")
+    if kind not in KINDS:
+        raise ValueError(f"unknown kind {kind}")
+    fields = ("observation", "unmet_need", "disproof", *(["direction"] if kind == "beyond" else []))
+    finding = {"kind": kind, **{field: _text(raw.get(field), field) for field in fields}, "evidence": []}
     if not isinstance(raw.get("evidence"), list) or not raw["evidence"]:
         raise ValueError("no evidence")
     for item in raw["evidence"]:
         if not isinstance(item, dict):
             raise ValueError("an evidence item is not an object")
-        _text(item.get("session"), "session")
+        checked = {"session": _text(item.get("session"), "session")}
         if item.get("quote") is None and item.get("step") is None:
             raise ValueError("an evidence item has neither a step nor a quote")
+        if item.get("step") is not None:
+            checked["step"] = item["step"]
         if item.get("quote") is not None:
-            _text(item["quote"], "quote")
+            checked["quote"] = _text(item["quote"], "quote")
+        finding["evidence"].append(checked)
+    return finding
 
 
 def _check_reply(reply, people):
@@ -173,12 +178,12 @@ def _cite(item, people):
     if person is None:
         raise ValueError(f"unknown session {item['session']}")
     cited = {"session": person["session"]}
-    if item.get("step") is not None:
+    if "step" in item:
         step = next((s for s in person["trace"] if "step" in s and s["step"] == item["step"]), None)
         if step is None:
             raise ValueError(f"{person['session']} has no step {item['step']}")
         cited.update({k: step.get(k) for k in ("step", "intent", "state", "screenshot")})
-    if item.get("quote") is not None:
+    if "quote" in item:
         if sum(map(str.isalnum, item["quote"])) < MIN_QUOTE_CHARACTERS:
             raise ValueError(f"{item['quote']!r} is too short to identify what was said")
         if not _said(item["quote"], person["said"]):
@@ -195,19 +200,19 @@ def _describe(person):
 
 
 def _finding(raw, people):
-    _check_finding(raw)
-    evidence = [_cite(item, people) for item in raw["evidence"]]
+    finding = _check_finding(raw)
+    evidence = [_cite(item, people) for item in finding["evidence"]]
     cited = dict.fromkeys(item["session"] for item in evidence)
     if unsupported := set(cited) - {item["session"] for item in evidence if "step" in item}:
         raise ValueError(f"no step in the product supports it for {', '.join(sorted(unsupported))}")
     return {
-        "kind": raw["kind"],
-        "treat_as": KINDS[raw["kind"]],
-        "statement": f"According to {'; '.join(_describe(people[sid]) for sid in cited)}: {raw['observation']}",
+        "kind": finding["kind"],
+        "treat_as": KINDS[finding["kind"]],
+        "statement": f"According to {'; '.join(_describe(people[sid]) for sid in cited)}: {finding['observation']}",
         "seen_in": f"{len(cited)} of {len(people)} simulated sessions",
-        "unmet_need": raw["unmet_need"],
-        **({"direction_to_test": raw["direction"]} if raw["kind"] == "beyond" else {}),
-        "would_be_wrong_if": raw["disproof"],
+        "unmet_need": finding["unmet_need"],
+        **({"direction_to_test": finding["direction"]} if finding["kind"] == "beyond" else {}),
+        "would_be_wrong_if": finding["disproof"],
         "evidence": evidence,
     }
 

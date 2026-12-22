@@ -224,8 +224,14 @@ class Study(IsolatedAsyncioTestCase):
 
     async def test_malformed_findings_do_not_cost_the_valid_ones(self):
         sid = self.sids[0]
-        malformed = ["text", self.finding(evidence=[sid]), self.finding(kind=["beyond"]), self.finding(disproof=[" "])]
-        both = self.finding(evidence=[{"session": sid, "step": 1, "quote": "It shows one total."}])
+        malformed = [
+            "text",
+            self.finding(evidence=[sid]),
+            self.finding(kind=["beyond"]),
+            self.finding(disproof=[" "]),
+            self.finding(kind="beyond ", direction=" "),
+        ]
+        both = self.finding(kind="beyond ", evidence=[{"session": sid, "step": 1, "quote": "It shows one total."}])
         result = analyze_feedback([self.out], scripted(self.reply(*malformed, both))[0])
         self.assertEqual([r["claim"] for r in result["rejected"]], malformed)
         ((cited,),) = [f["evidence"] for f in result["findings"]]

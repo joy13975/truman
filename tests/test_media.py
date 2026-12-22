@@ -4,16 +4,20 @@ import tempfile
 import unittest
 from io import BytesIO
 from pathlib import Path
+from unittest.mock import patch
 
 from PIL import Image, ImageDraw
 
 from truman.media import (
     FrameSample,
+    MediaClip,
+    deliver,
     extract_audio,
     extract_frames,
     render_storyboard,
     sample_frames,
     scrub_clip,
+    scrub_recording,
 )
 
 
@@ -134,3 +138,45 @@ class MediaSamplingTest(unittest.TestCase):
             )
             self.assertEqual(len(range_meta["timestamps_ms"]), 3)
             self.assertEqual([c.kind for c in range_clips], ["image", "image", "audio"])
+
+    def test_a_recording_without_a_stated_duration_is_measured(self):
+        if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+            self.skipTest("ffmpeg/ffprobe not installed")
+        for kind, source in (("audio", "sine=d=2"), ("video", "testsrc=d=2:s=160x90:r=10")):
+            with self.subTest(kind), tempfile.TemporaryDirectory() as tmp:
+                streamed = subprocess.run(
+                    ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", source, "-f", "webm", "pipe:1"],
+                    capture_output=True,
+                    check=True,
+                ).stdout
+                path = Path(tmp) / "clip.webm"
+                path.write_bytes(streamed)
+                (clip,) = deliver(
+                    {},
+                    [MediaClip(kind=kind, mime=f"{kind}/webm", data=streamed)],
+                    strategy="even",
+                    max_frames=4,
+                    modalities=frozenset({kind}),
+                    archive=lambda _, path=path: path,
+                ).clips
+                self.assertAlmostEqual(clip.duration_ms, 2000, delta=50)
+
+    def test_a_host_without_ffmpeg_still_delivers_what_needs_no_conversion(self):
+        recordings = {}
+        clips = [
+            MediaClip(kind="video", mime="video/mp4", data=b"mp4", duration_ms=7),
+            MediaClip(kind="audio", mime="audio/mpeg", data=b"mp3", duration_ms=7),
+        ]
+        modalities = frozenset({"image", "audio", "video"})
+        with patch("truman.media.shutil.which", return_value=None):
+            delivery = deliver(
+                recordings,
+                clips,
+                strategy="even",
+                max_frames=4,
+                modalities=modalities,
+                archive=lambda _: Path("clip.mp4"),
+            )
+            self.assertEqual([(c.data, c.duration_ms) for c in delivery.clips], [(b"mp4", None), (b"mp3", None)])
+            with self.assertRaises(ValueError):
+                scrub_recording(recordings, {"at_ms": 0}, modalities=modalities)

@@ -474,6 +474,33 @@ class SDKTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(session.interrupted)
         self.assertEqual(events[-1]["op"], "interrupted")
 
+    async def test_no_scrub_request_ends_a_session_whose_raw_video_is_readable(self):
+        if not shutil.which("ffmpeg"):
+            self.skipTest("ffmpeg not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            mp4 = Path(tmp) / "clip.mp4"
+            make = "ffmpeg -v error -f lavfi -i testsrc=d=2:s=160x90:r=30000/1001 -f lavfi -i sine=d=2 -pix_fmt yuv420p"
+            subprocess.run([*make.split(), mp4], check=True)
+            clip = MediaClip(kind="video", mime="video/mp4", data=mp4.read_bytes())
+        session, _, _ = self.session(_Returns(media=[clip]), "image", "audio", "video")
+        await session.use({"kind": "watch"}, "Watch")
+        ends = []
+        for times in (
+            {"at_ms": 2000},
+            {"at_ms": 10**20},
+            {"start_ms": 1999, "end_ms": 4000},
+            {"start_ms": 10**20, "end_ms": 10**21},
+        ):
+            obs = await session.use({"kind": "scrub", **times}, "Look at the end")
+            ends.append((obs.media[-1].timestamps_ms, obs.media[-1].data))
+        self.assertEqual(len(set(ends)), 1)
+        self.assertTrue(1900 < ends[0][0][0] < 2000)
+        with self.assertRaises(ValueError):
+            await session.use(
+                {"kind": "scrub", "start_ms": 3000, "end_ms": 4000, "include_audio": True}, "Listen past the end"
+            )
+        self.assertFalse(session.interrupted)
+
     async def test_unusable_sampling_choice_is_refused_before_the_device_acts(self):
         burst = [FrameSample(timestamp_ms=i * 100, image=PNG) for i in range(4)]
         device = _Returns(video_frames=burst)

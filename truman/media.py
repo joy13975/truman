@@ -11,6 +11,7 @@ import tempfile
 import wave
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
+from fractions import Fraction
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Literal
@@ -35,7 +36,10 @@ _MIME_EXTENSIONS = {
 
 
 class MediaError(RuntimeError):
-    """A recording failed or cannot be delivered intact, so the session must stop."""
+    """A recording failed or cannot be delivered intact, so the session must stop.
+
+    A request that a readable recording cannot answer is never this. It is clamped or raises ValueError.
+    """
 
 
 @dataclass(frozen=True)
@@ -97,8 +101,33 @@ def _require_pil():
 def _require_binary(name: str) -> str:
     path = shutil.which(name)
     if not path:
-        raise MediaError(f"{name} is required on PATH to read recorded video or audio")
+        raise ValueError(f"{name} is required on PATH to read recorded video or audio")
     return path
+
+
+def _seconds(ms: int) -> str:
+    """ffmpeg exits with an error for a time beyond its clock, so a far request is capped at a million seconds."""
+    return f"{min(ms, 10**9) / 1000:.3f}"
+
+
+def _decode_to_end(path: Path, *skip: str) -> tuple[int, int]:
+    """Decode a recording and return when its last frame starts and when it ends, in ms."""
+    cmd = [_require_binary("ffmpeg"), "-v", "error", "-i", str(path), "-sn", *skip]
+    # The default time base is a guessed frame rate, which moves timestamps when the frames are uneven.
+    cmd.extend(["-enc_time_base:v", "1:1000000", "-f", "framecrc", "pipe:1"])
+    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    units, starts, ends = {}, [], []
+    for line in res.stdout.splitlines():
+        if line.startswith("#tb "):
+            stream, unit = line[4:].split(":")
+            units[stream] = 1000 * Fraction(unit.strip())
+        elif not line.startswith("#"):
+            stream, _, start, length, *_ = (field.strip() for field in line.split(","))
+            starts.append(int(start) * units[stream])
+            ends.append((int(start) + int(length)) * units[stream])
+    if res.returncode != 0 or not starts:
+        raise MediaError(f"No frame of {path} can be decoded: {res.stderr.strip()}")
+    return math.floor(max(starts)), round(max(ends))
 
 
 def _luma_grid(image_bytes: bytes) -> Any:
@@ -302,11 +331,18 @@ def probe_video(video_path: Path) -> dict[str, Any]:
     if res.returncode != 0:
         raise MediaError(f"ffprobe failed on {video_path}: {res.stderr.strip()}")
     payload = json.loads(res.stdout)
-    dur_s = float((payload.get("format") or {}).get("duration") or 0.0)
+    stated_ms = round(1000 * float((payload.get("format") or {}).get("duration") or 0))
     return {
-        "duration_ms": round(dur_s * 1000),
+        "duration_ms": stated_ms or _decode_to_end(video_path)[1],
         "has_audio": any(s.get("codec_type") == "audio" for s in payload.get("streams") or []),
     }
+
+
+def _duration_ms(path: Path) -> int | None:
+    """Measure a clip that is delivered as it is. A host without the tools delivers it with an unknown length."""
+    if not (shutil.which("ffprobe") and shutil.which("ffmpeg")):
+        return None
+    return probe_video(path)["duration_ms"]
 
 
 def _measured(clip: MediaClip) -> MediaClip:
@@ -323,7 +359,7 @@ def _measured(clip: MediaClip) -> MediaClip:
         with tempfile.NamedTemporaryFile(suffix=clip.extension()) as f:
             f.write(clip.data)
             f.flush()
-            return replace(clip, duration_ms=probe_video(Path(f.name))["duration_ms"])
+            return replace(clip, duration_ms=_duration_ms(Path(f.name)))
 
 
 def extract_frames(
@@ -343,11 +379,11 @@ def extract_frames(
         out_pattern = str(Path(tmp) / "f_%06d.png")
         cmd = [ffmpeg, "-v", "error"]
         if start_ms is not None and start_ms > 0:
-            cmd.extend(["-ss", f"{start_ms / 1000:.3f}"])
+            cmd.extend(["-ss", _seconds(start_ms)])
         cmd.extend(["-i", str(video_path)])
         if end_ms is not None:
             dur = max(1, end_ms - start_offset)
-            cmd.extend(["-t", f"{dur / 1000:.3f}"])
+            cmd.extend(["-t", _seconds(dur)])
         cmd.extend(["-vf", vf, out_pattern])
         res = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if res.returncode != 0:
@@ -361,6 +397,7 @@ def extract_frames(
 
 
 def extract_frame_at(video_path: Path, at_ms: int) -> FrameSample:
+    """Return the frame at a moment, or the last frame when the moment is after it."""
     if at_ms < 0:
         raise ValueError("at_ms must be >= 0")
     ffmpeg = _require_binary("ffmpeg")
@@ -369,10 +406,11 @@ def extract_frame_at(video_path: Path, at_ms: int) -> FrameSample:
             ffmpeg,
             "-v",
             "error",
-            "-ss",
-            f"{at_ms / 1000:.3f}",
             "-i",
             str(video_path),
+            # Seeking after the input decodes up to the moment, because MPEG-TS has no index to seek by.
+            "-ss",
+            _seconds(at_ms),
             "-frames:v",
             "1",
             "-f",
@@ -384,6 +422,10 @@ def extract_frame_at(video_path: Path, at_ms: int) -> FrameSample:
         capture_output=True,
         check=False,
     )
+    if res.returncode == 0 and not res.stdout:
+        last_ms, _ = _decode_to_end(video_path, "-an")
+        if at_ms > last_ms:
+            return extract_frame_at(video_path, last_ms)
     if res.returncode != 0 or not res.stdout:
         raise MediaError(f"ffmpeg single-frame scrub failed at {at_ms}ms: {res.stderr.decode(errors='replace')}")
     return FrameSample(timestamp_ms=at_ms, image=res.stdout)
@@ -401,11 +443,11 @@ def extract_audio(
     start_offset = max(0, start_ms or 0)
     cmd = [ffmpeg, "-v", "error"]
     if start_ms is not None and start_ms > 0:
-        cmd.extend(["-ss", f"{start_ms / 1000:.3f}"])
+        cmd.extend(["-ss", _seconds(start_ms)])
     cmd.extend(["-i", str(video_path)])
     if end_ms is not None:
         dur = max(1, end_ms - start_offset)
-        cmd.extend(["-t", f"{dur / 1000:.3f}"])
+        cmd.extend(["-t", _seconds(dur)])
     cmd.extend(["-vn", "-ac", "1", "-ar", "16000", "-f", "wav", "pipe:1"])
     res = subprocess.run(cmd, capture_output=True, check=False)
     if res.returncode != 0 or not res.stdout:
@@ -497,7 +539,7 @@ def scrub_clip(
         )
     if include_audio:
         audio = extract_audio(video_path, start_ms=start_ms, end_ms=end_ms) if video_path is not None else None
-        if audio is None:
+        if audio is None or not audio.duration_ms:
             raise ValueError("This clip has no sound to scrub")
         clips.append(audio)
     return clips, {
@@ -552,11 +594,11 @@ def deliver(
     video_path = info = None
     if video is not None:
         video_path = archive(video)
-        info = probe_video(video_path)
         if "video" in modalities:
             recordings[clip_id] = Recording(tuple(frames), video_path)
-            raw = replace(video, clip_id=clip_id, duration_ms=info["duration_ms"])
+            raw = replace(video, clip_id=clip_id, duration_ms=_duration_ms(video_path))
             return Delivery((raw, *rest), {"clip_id": clip_id})
+        info = probe_video(video_path)
         frames = frames or extract_frames(video_path, fps=fps)
         if not frames:
             raise MediaError(f"Video {clip_id} yielded no decodable frames")
