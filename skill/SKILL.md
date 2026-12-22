@@ -70,7 +70,7 @@ truman feedback <RUN_ID> [<RUN_ID> ...]
 - Any QA profile works here. Truman drafts a need and what the person does about it today, and shows both in `truman review`; the saved profile does not change. `--needs N` drafts N different needs for the same person and gives one to each participant.
 - To define a feedback profile, pass `--audience`, `--need` and `--alternative` with `--profile-name`. QA refuses such a profile, because a personal need has no promised outcome to check.
 - A need is about the person's life ("wants to do less reading while playing"), never a feature ("wants voice control"). If you already suspect the answer, put it in `--question`, not in the need.
-- `truman feedback` reads finished runs together. It returns at most five `beyond` items plus `undiscovered` and `broken` ones, which belong in a QA run.
+- `truman feedback` reads finished runs together. It returns `beyond` items plus `undiscovered` and `broken` ones, which belong in a QA run.
 
 Report feedback as what one modelled person did in one situation, never as a fact about the product or its users:
 - Open with `qualification.notice`, then name the profile, scenario, assigned need and `need_source`.

@@ -7,19 +7,33 @@ import shutil
 import sys
 import tempfile
 import time
+import wave
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime, timedelta, timezone
+from io import BytesIO
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from playwright.async_api import async_playwright
 
-from .media import FrameSample, MediaClip, render_storyboard, sample_frames, scrub_clip
+from .media import (
+    Delivery,
+    FrameSample,
+    MediaClip,
+    MediaError,
+    Recording,
+    deliver,
+    sampling_options,
+    scrub_recording,
+)
 
-# Headless Chromium shares its platform clipboard across BrowserContexts.
+CHROMIUM = "/usr/bin/chromium"
+MODALITIES = frozenset({"text", "image", "audio"})
+
 # A page drawing WebGL in software can take over 8 s to paint one frame.
 SCREENSHOT_MS = 30000
 
+# Headless Chromium shares its platform clipboard across BrowserContexts.
 _CLIPBOARD = """
 (() => {
   const copy = window.trumanCopy;
@@ -122,6 +136,56 @@ async def _run(env, *args):
         await _stop(p)
 
 
+class SinkRecorder:
+    """Listens to one seat's sink for the whole session.
+
+    PulseAudio takes seconds to start a sink nobody reads, and a page's audio clock stalls with it.
+    """
+
+    RATE = 16000
+    BYTES_PER_MS = RATE * 2 // 1000
+
+    def __init__(self, proc):
+        self.proc = proc
+        self.sound = bytearray()
+        self.recording = False
+        self.arrived = asyncio.Condition()
+
+    async def pump(self):
+        while chunk := await self.proc.stdout.read(4096):
+            async with self.arrived:
+                if self.recording:
+                    self.sound += chunk
+                    self.arrived.notify_all()
+        async with self.arrived:
+            self.arrived.notify_all()
+
+    def start(self):
+        self.sound = bytearray()
+        self.recording = True
+
+    async def take(self, ms, patience=3) -> MediaClip:
+        """Return the first ms of sound since start."""
+        size = ms * self.BYTES_PER_MS
+        try:
+            async with asyncio.timeout(patience), self.arrived:
+                await self.arrived.wait_for(lambda: len(self.sound) >= size or self.proc.stdout.at_eof())
+        except TimeoutError:
+            pass
+        self.recording = False
+        if len(self.sound) < size:
+            await _stop(self.proc)
+            reason = (await self.proc.stderr.read()).decode(errors="replace").strip()
+            raise MediaError(f"Recorded {len(self.sound) // self.BYTES_PER_MS} of {ms} ms of sound. {reason}")
+        out = BytesIO()
+        with wave.open(out, "wb") as wav:
+            wav.setnchannels(1)
+            wav.setsampwidth(2)
+            wav.setframerate(self.RATE)
+            wav.writeframes(self.sound[:size])
+        return MediaClip(kind="audio", mime="audio/wav", data=out.getvalue(), label="audio")
+
+
 class VisualPool:
     def __init__(self):
         self.stack = AsyncExitStack()
@@ -140,7 +204,7 @@ class VisualPool:
             if self.browser is None or not self.browser.is_connected():
                 pw = await self.stack.enter_async_context(async_playwright())
                 self.browser = await pw.chromium.launch(
-                    executable_path="/usr/bin/chromium",
+                    executable_path=CHROMIUM,
                     args=["--mute-audio", "--disable-background-networking"],
                 )
                 self.stack.push_async_callback(self.browser.close)
@@ -163,11 +227,10 @@ class VisualPool:
     async def preflight(self):
         await self._browser(True)
 
-    async def _audio_browser(self, stack: AsyncExitStack, slot: int, sink_name: str, env: dict):
+    async def _audio_browser(self, stack: AsyncExitStack, sink_name: str, env: dict):
         pw = await stack.enter_async_context(async_playwright())
-        chromium = "/usr/bin/chromium" if Path("/usr/bin/chromium").exists() else None
         browser = await pw.chromium.launch(
-            executable_path=chromium,
+            executable_path=CHROMIUM,
             ignore_default_args=["--mute-audio"],
             args=["--disable-background-networking", "--autoplay-policy=no-user-gesture-required"],
             env={**os.environ, **env, "PULSE_SINK": sink_name},
@@ -175,9 +238,10 @@ class VisualPool:
         stack.push_async_callback(browser.close)
         return browser
 
-    async def _setup_audio_sink(self, stack: AsyncExitStack, slot: int) -> tuple[str, dict]:
-        if not shutil.which("pulseaudio") or not shutil.which("pactl") or not shutil.which("ffmpeg"):
-            raise RuntimeError("Browser audio capture requires pulseaudio, pactl, and ffmpeg on PATH")
+    async def _setup_audio_sink(self, stack: AsyncExitStack, slot: int) -> tuple[str, dict, SinkRecorder]:
+        if missing := [tool for tool in ("pulseaudio", "pactl", "parec") if not shutil.which(tool)]:
+            raise RuntimeError(f"Browser audio capture requires {', '.join(missing)} on PATH")
+        sink = f"seat_{slot}"
         runtime_dir = stack.enter_context(tempfile.TemporaryDirectory(prefix=f"truman-pa-{slot}-"))
         env = {
             "XDG_RUNTIME_DIR": runtime_dir,
@@ -191,13 +255,12 @@ class VisualPool:
             "--disallow-exit",
             "--disable-shm=yes",
             "--load=module-native-protocol-unix",
-            f"--load=module-null-sink sink_name=seat_{slot}",
+            f"--load=module-null-sink sink_name={sink}",
             env={**os.environ, **env},
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
         )
         stack.push_async_callback(_stop, pa)
-        sink = f"seat_{slot}"
         for _ in range(50):
             probe = await asyncio.create_subprocess_exec(
                 "pactl",
@@ -210,20 +273,39 @@ class VisualPool:
             )
             out, _ = await probe.communicate()
             if probe.returncode == 0 and sink.encode() in out:
-                return sink, env
+                break
             await asyncio.sleep(0.05)
-        raise RuntimeError(f"PulseAudio null sink {sink} failed to start")
+        else:
+            raise RuntimeError(f"PulseAudio null sink {sink} failed to start")
+        parec = await asyncio.create_subprocess_exec(
+            "parec",
+            f"--device={sink}.monitor",
+            "--format=s16le",
+            f"--rate={SinkRecorder.RATE}",
+            "--channels=1",
+            "--latency-msec=20",
+            "--raw",
+            env={**os.environ, **env},
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stack.push_async_callback(_stop, parec)
+        recorder = SinkRecorder(parec)
+        stack.callback(asyncio.create_task(recorder.pump()).cancel)
+        recorder.start()
+        await recorder.take(1, patience=10)
+        return sink, env, recorder
 
     @asynccontextmanager
     async def open(self, slot: int, root: Path, config: dict):
         async with AsyncExitStack() as stack:
             d = Device(slot, root, config, stack, x11_lock=self.x11_lock)
             if config.get("audio"):
-                d.audio_sink, d.audio_env = await self._setup_audio_sink(stack, slot)
+                sink, env, d.sound = await self._setup_audio_sink(stack, slot)
             if config["surface"] == "desktop":
                 await d.editor(config.get("file", "notes.txt"))
             elif config.get("audio"):
-                browser = await self._audio_browser(stack, slot, d.audio_sink, d.audio_env)
+                browser = await self._audio_browser(stack, sink, env)
                 await d.start(browser)
             else:
                 await d.start(await self._browser(d.touch))
@@ -251,12 +333,11 @@ class Device:
         self.context = None
         self.touch = config.get("touch", False)
         self.accessibility = bool(config.get("accessibility", False))
-        self.audio_sink = None
-        self.audio_env = {}
+        self.sound: SinkRecorder | None = None
         self.frozen = False
         self.last_event = {}
         self.last_media: list[MediaClip] = []
-        self._clips: dict[str, list[FrameSample]] = {}
+        self._clips: dict[str, Recording] = {}
         self.seed = config.get("seed", 0)
         self.rng = random.Random(self.seed)
         self.sigma = 2.5 if self.touch else 1
@@ -338,6 +419,8 @@ class Device:
         self.instructions += " Browser also supports back, tab index (zero based), upload file after clicking a file chooser, browser to return from desktop."
         if self.accessibility:
             self.instructions += " Accessible navigation: a11y returns the page accessibility tree."
+        if self.sound:
+            self.instructions += " The page can make sound: watch also returns the sound that plays during it."
         self.url = self.config.get("url", "https://truman.invalid/")
         if "url" in self.config and "_fetch" not in self.config:
             raise ValueError("Live URL needs an approved broker connection")
@@ -366,7 +449,7 @@ class Device:
         self.context.on("page", register)
         self.page = await self.context.new_page()
         self.context.set_default_timeout(8000)
-        self.frozen = "url" not in self.config and not self.audio_sink
+        self.frozen = "url" not in self.config and not self.sound
         if self.frozen:
             epoch = datetime.now(timezone.utc)
             await self.page.clock.install(time=epoch)
@@ -496,157 +579,39 @@ class Device:
                 await _stop(capture)
         return await self.page.screenshot(timeout=SCREENSHOT_MS)
 
-    async def _record_audio_start(self, out_path: Path):
-        if not self.audio_sink:
-            return None
-        return await asyncio.create_subprocess_exec(
-            "ffmpeg",
-            "-v",
-            "error",
-            "-y",
-            "-f",
-            "pulse",
-            "-i",
-            f"{self.audio_sink}.monitor",
-            "-ac",
-            "1",
-            "-ar",
-            "16000",
-            str(out_path),
-            env={**os.environ, **self.audio_env},
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL,
-        )
-
-    async def _record_audio_stop(self, proc, out_path: Path, duration_ms: int) -> MediaClip | None:
-        if proc is None:
-            return None
-        if proc.returncode is None and proc.stdin is not None:
-            try:
-                proc.stdin.write(b"q\n")
-                await proc.stdin.drain()
-            except OSError:
-                pass
-        try:
-            await asyncio.wait_for(proc.wait(), 3)
-        except TimeoutError:
-            await _stop(proc)
-        if out_path.is_file() and out_path.stat().st_size > 44:
-            return MediaClip(
-                kind="audio",
-                mime="audio/wav",
-                data=out_path.read_bytes(),
-                duration_ms=duration_ms,
-                label="audio",
-            )
-        return None
-
-    async def _watch(self, action: dict) -> tuple[str, bytes]:
+    async def _watch(self, action: dict) -> Delivery:
         duration_ms = int(action.get("ms", 2000))
         if not 100 <= duration_ms <= 30000:
             raise ValueError("Watch duration must be 100–30000 ms")
         fps = float(action.get("fps", 8.0))
         if not 1.0 <= fps <= 20.0:
             raise ValueError("Watch fps must be 1–20")
-        strategy = str(action.get("strategy", "change"))
-        max_frames = min(9, max(1, int(action.get("max_frames", 6))))
+        strategy, max_frames = sampling_options(action, "change", 6)
         step_ms = max(25, round(1000.0 / fps))
 
-        audio_tmp = Path(tempfile.mkdtemp(prefix="truman-aud-")) / "watch.wav" if self.audio_sink else None
-        audio_proc = await self._record_audio_start(audio_tmp) if audio_tmp else None
         frames: list[FrameSample] = []
         modeled = self.frozen and not self.env
         elapsed_ms = 0
+        if self.sound:
+            self.sound.start()
         started = time.monotonic()
-        try:
-            frames.append(FrameSample(timestamp_ms=0, image=await self._screenshot()))
-            while elapsed_ms < duration_ms:
-                if not modeled:
-                    elapsed_ms = round(1000 * (time.monotonic() - started))
-                due = min((elapsed_ms // step_ms + 1) * step_ms, max(duration_ms, elapsed_ms))
-                await self.delay(due - elapsed_ms, "intentional_wait_ms")
-                elapsed_ms = due if modeled else round(1000 * (time.monotonic() - started))
-                frames.append(FrameSample(timestamp_ms=elapsed_ms, image=await self._screenshot()))
-        finally:
-            audio_clip = (
-                await self._record_audio_stop(audio_proc, audio_tmp, elapsed_ms)
-                if audio_tmp is not None
-                else None
-            )
-            if audio_tmp is not None:
-                shutil.rmtree(audio_tmp.parent, ignore_errors=True)
-
-        clip_id = f"clip-{len(self._clips) + 1}"
-        self._clips[clip_id] = frames
-        sampled = sample_frames(frames, strategy=strategy, max_frames=max_frames)
-        timestamps = tuple(f.timestamp_ms for f in sampled.frames)
-        storyboard = render_storyboard(sampled)
-        final_png = sampled.frames[-1].image
-
-        self.last_media = [
-            MediaClip(
-                kind="image",
-                mime="image/png",
-                data=storyboard,
-                duration_ms=sampled.duration_ms,
-                timestamps_ms=timestamps,
-                label=f"storyboard-{strategy}",
-                clip_id=clip_id,
-            ),
-        ]
-        if audio_clip is not None:
-            self.last_media.append(audio_clip)
-        self.last_event["clip_id"] = clip_id
-        self.last_event["sampling"] = {
-            "strategy": strategy,
-            "total_frames": sampled.total_frames,
-            "duration_ms": sampled.duration_ms,
-            "timestamps_ms": list(timestamps),
-        }
-        self.last_event["emulation_limit"] = (
-            f"Video {clip_id} ({sampled.duration_ms}ms) sampled to "
-            f"{len(sampled.frames)}/{sampled.total_frames} frames via '{strategy}' strategy"
-        )
-        ts_label = ", ".join(f"{t}ms" for t in timestamps)
-        surface_info = (
-            "Desktop 960x640"
-            if self.env
-            else f"Browser {self.page.viewport_size} tabs={len(self.context.pages)}"
-        )
-        info = (
-            f"{surface_info}\n"
-            f"[clip_id={clip_id} duration={sampled.duration_ms}ms strategy={strategy} "
-            f"sampled={len(sampled.frames)}/{sampled.total_frames} at {ts_label}; "
-            f"scrub with kind='scrub' clip_id='{clip_id}' at_ms=... or start_ms=... end_ms=...]"
-        )
-        return info, final_png
-
-    def _scrub(self, action: dict) -> tuple[str, bytes]:
-        if not self._clips:
-            raise ValueError("No recorded video clip available to scrub")
-        clip_id = str(action.get("clip_id") or list(self._clips)[-1])
-        frames = self._clips.get(clip_id)
-        if frames is None:
-            raise ValueError(f"Unknown clip_id: {clip_id}. Available: {sorted(self._clips)}")
-        at_ms = int(action["at_ms"]) if action.get("at_ms") is not None else None
-        start_ms = int(action["start_ms"]) if action.get("start_ms") is not None else None
-        end_ms = int(action["end_ms"]) if action.get("end_ms") is not None else None
-        strategy = str(action.get("strategy") or "even")
-        max_frames = min(9, max(1, int(action.get("max_frames") or 4)))
-        clips, meta = scrub_clip(
-            source_frames=frames,
-            at_ms=at_ms,
-            start_ms=start_ms,
-            end_ms=end_ms,
+        frames.append(FrameSample(timestamp_ms=0, image=await self._screenshot()))
+        while elapsed_ms < duration_ms:
+            if not modeled:
+                elapsed_ms = round(1000 * (time.monotonic() - started))
+            due = min((elapsed_ms // step_ms + 1) * step_ms, max(duration_ms, elapsed_ms))
+            await self.delay(due - elapsed_ms, "intentional_wait_ms")
+            elapsed_ms = due if modeled else round(1000 * (time.monotonic() - started))
+            frames.append(FrameSample(timestamp_ms=elapsed_ms, image=await self._screenshot()))
+        return await asyncio.to_thread(
+            deliver,
+            self._clips,
+            [await self.sound.take(elapsed_ms)] if self.sound else [],
+            frames,
             strategy=strategy,
             max_frames=max_frames,
+            modalities=MODALITIES,
         )
-        self.last_event["clip_id"] = clip_id
-        self.last_event["scrub"] = meta
-        self.last_media = clips[:-1]
-        ts_label = ", ".join(f"{t}ms" for t in meta["timestamps_ms"])
-        return f"Scrubbed {clip_id} ({meta['mode']}): frame(s) at {ts_label}.", clips[-1].data
 
     async def act(self, a):
         start = time.monotonic()
@@ -665,14 +630,6 @@ class Device:
             "app_response_ms": 0,
         }
         kind = a["kind"]
-        if kind == "watch":
-            info, image = await self._watch(a)
-            self.last_event["wall_ms"] = round(1000 * (time.monotonic() - start))
-            return info, image
-        if kind == "scrub":
-            info, image = self._scrub(a)
-            self.last_event["wall_ms"] = round(1000 * (time.monotonic() - start))
-            return info, image
         if a.get("think_ms"):
             think = int(a["think_ms"])
             if not 0 <= think <= 60000:
@@ -682,7 +639,12 @@ class Device:
             else:
                 self.last_event["modeled_user_ms"] += think
         a11y_text = None
-        if kind in ("tap", "drag", "hold"):
+        delivery = None
+        if kind == "watch":
+            delivery = await self._watch(a)
+        elif kind == "scrub":
+            delivery = await asyncio.to_thread(scrub_recording, self._clips, a, modalities=MODALITIES)
+        elif kind in ("tap", "drag", "hold"):
             await self.contact(self.points(a))
         elif kind == "desktop":
             await self.editor(a["file"], a.get("app", "editor"))
@@ -753,17 +715,32 @@ class Device:
                 self.chooser = None
             else:
                 raise ValueError("Unsupported browser action")
-        await self.delay(160, "app_response_ms")
-        image = await self._screenshot()
+        if delivery is None:
+            await self.delay(160, "app_response_ms")
+            image = await self._screenshot()
+        else:
+            image = delivery.screen.data
+            self.last_media = [c for c in delivery.clips if c is not delivery.screen]
+            self.last_event.update(delivery.meta)
+            if delivery.limit:
+                self.last_event["emulation_limit"] = delivery.limit
         if self.env:
-            self.last_event["emulation_limit"] = (
-                "Linux Xvfb desktop cannot establish native iOS or macOS behavior"
+            self.last_event["emulation_limit"] = "; ".join(
+                filter(
+                    None,
+                    (
+                        "Linux Xvfb desktop cannot establish native iOS or macOS behavior",
+                        self.last_event.get("emulation_limit"),
+                    ),
+                )
             )
             info = "Desktop 960x640"
         else:
             info = f"Browser {self.page.viewport_size} tabs={len(self.context.pages)}"
             if a11y_text is not None:
                 info += "\n" + a11y_text
+        if delivery is not None:
+            info += "\n" + delivery.text
         while self.downloads:
             d = self.downloads.pop(0)
             path = self.path(d.suggested_filename)
@@ -781,7 +758,7 @@ class Device:
             None if active_modeled else "Live browser or desktop clock advances during model inference"
         )
         self.last_event["wall_ms"] = wall_ms
-        if not active_modeled:
+        if not active_modeled and delivery is None:
             real_user_wait = self.last_event["intentional_wait_ms"] + (
                 self.last_event["points"][-1][0] if self.last_event.get("points") else 0
             )

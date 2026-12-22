@@ -7,6 +7,7 @@ from .media import (
     VALID_MODALITIES,
     FrameSample,
     MediaClip,
+    MediaError,
     SampledFrames,
     extract_audio,
     extract_frame_at,
@@ -17,7 +18,7 @@ from .media import (
     scrub_clip,
 )
 from .motor import MotorModel
-from .prepare import challenge, interview, override
+from .prepare import challenge, for_participant, interview, override
 from .prepare import prepare as prepare_scenario
 from .sdk import (
     DEVICE_TOOL_SCHEMA,
@@ -57,6 +58,7 @@ __all__ = [
     "IsolationAttestation",
     "IsolationError",
     "MediaClip",
+    "MediaError",
     "ModalityError",
     "MotorModel",
     "ResponsesExecutor",
@@ -69,6 +71,7 @@ __all__ = [
     "extract_audio",
     "extract_frame_at",
     "extract_frames",
+    "for_participant",
     "format_followup_prompt",
     "format_interview_prompt",
     "interview",

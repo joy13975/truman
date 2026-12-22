@@ -28,8 +28,7 @@ def _frame(color: tuple[int, int, int], *, box: tuple[int, int, int, int, tuple[
 
 
 class MediaSamplingTest(unittest.TestCase):
-    def test_change_catches_brief_ui_flash_missed_by_even_and_hybrid_preserves_coverage(self):
-        # 5.0s UI timeline at 10 fps (51 frames): mostly static, with a 100ms red error toast at 2300ms.
+    def test_change_and_hybrid_catch_brief_ui_flash_missed_by_even(self):
         base = _frame((240, 244, 248))
         toast = _frame((240, 244, 248), box=(180, 12, 310, 56, (220, 38, 38)))
         frames = [
@@ -50,6 +49,24 @@ class MediaSamplingTest(unittest.TestCase):
         with Image.open(BytesIO(board)) as img:
             self.assertGreater(img.width, 400)
             self.assertGreater(img.height, 200)
+            self.assertIn((220, 38, 38), {color for _, color in img.convert("RGB").getcolors(img.width * img.height)})
+
+    def test_hybrid_leaves_a_smaller_blind_spot_than_change_when_changes_cluster(self):
+        frames = [
+            FrameSample(
+                timestamp_ms=i * 100,
+                image=_frame((240, 244, 248), box=(40 * (i % 7), 10, 40 * (i % 7) + 60, 100, (200, 30 * (i % 7), 40)))
+                if 2 <= i <= 9
+                else _frame((240, 244, 248)),
+            )
+            for i in range(51)
+        ]
+
+        def blind_spot(strategy):
+            ts = [f.timestamp_ms for f in sample_frames(frames, strategy=strategy, max_frames=8).frames]
+            return max(b - a for a, b in zip(ts, ts[1:]))
+
+        self.assertLess(blind_spot("hybrid"), blind_spot("change"))
 
     def test_even_provides_uniform_coverage_across_continuous_motion(self):
         frames = [
@@ -110,6 +127,7 @@ class MediaSamplingTest(unittest.TestCase):
             self.assertIsNotNone(audio)
             self.assertEqual(audio.mime, "audio/wav")
             self.assertGreater(len(audio.data), 1000)
+            self.assertAlmostEqual(extract_audio(mp4, start_ms=1500, end_ms=9000).duration_ms, 500, delta=100)
 
             range_clips, range_meta = scrub_clip(
                 video_path=mp4, start_ms=500, end_ms=1500, strategy="even", max_frames=3, include_audio=True

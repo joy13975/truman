@@ -16,6 +16,7 @@ from pathlib import Path
 RUN_LIMITS = dict(timeout=420, calls=64, attempts=3)
 FEEDBACK_LIMITS = dict(timeout=1200, calls=96, attempts=3)
 SELF_LIMITS = dict(timeout=1200, calls=200, attempts=2)
+MODES = ("qa", "feedback")
 
 
 def limits_for(review, participants):
@@ -90,7 +91,7 @@ def parser():
     prepare.add_argument("--audience", help="Intended users, preferences, experience and constraints")
     prepare.add_argument(
         "--mode",
-        choices=("qa", "feedback"),
+        choices=MODES,
         help="qa checks intended behavior; feedback looks past it from one simulated person's need (default qa)",
     )
     prepare.add_argument("--profile", help="Reuse a saved profile by name")
@@ -550,6 +551,8 @@ def reviewed(args, scenario):
             draft["surface"] = prompt_or_fail("--surface", "Surface (terminal/browser/desktop/ios) ")
         if draft["surface"] not in ("terminal", "browser", "desktop", "ios"):
             raise ValueError("Expected terminal, browser, desktop or ios")
+        if draft.get("audio") and draft["surface"] != "browser":
+            raise ValueError("Sound is captured on the browser surface only. Omit --audio.")
         if draft["surface"] == "browser" and not (draft.get("files") or draft.get("url")):
             draft["url"] = prompt_or_fail("--url", "Target URL ")
         if draft["surface"] == "ios":
@@ -711,7 +714,7 @@ def host(args):
                     **select_candidates(
                         models,
                         benchmarks,
-                        visual=args.visual,
+                        modalities=("image",) if args.visual else (),
                         effort=args.effort,
                         min_score=args.min_score,
                         aa_version=args.aa_version,
@@ -883,6 +886,8 @@ def host(args):
             if not actions:
                 raise ValueError("No recorded actions")
             job.update(participants=1, replay=actions)
+            if needs := review.get("needs"):
+                review["needs"] = [needs[participants.index(target) % len(needs)]]
             review["seed"] = target["seed"]
             report.update(mode="replay", session=target["id"])
             report.pop("qualification", None)

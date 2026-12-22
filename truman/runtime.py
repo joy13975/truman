@@ -1,5 +1,4 @@
 import asyncio
-import base64
 import json
 import os
 import re
@@ -16,10 +15,13 @@ import uvicorn
 from mcp.server.fastmcp import FastMCP
 from starlette.responses import Response
 
+from .media import MediaClip, MediaError
+
 _AUDIO_PLACEHOLDER_RE = re.compile(
     r"^\[Binary resource [^\]]*\((audio/[A-Za-z0-9.+-]+),\s*\d+\s*bytes\) saved to ([^\]]+)\]$"
 )
 _MAX_AUDIO_INLINE_BYTES = 16 << 20
+_ARCHIVED_AUDIO = "[prior audio attachment archived]"
 
 
 def _match_audio_file(text: str, allowed_dir: Path) -> tuple[str, Path] | None:
@@ -33,6 +35,11 @@ def _match_audio_file(text: str, allowed_dir: Path) -> tuple[str, Path] | None:
     if not resolved.is_file() or resolved.stat().st_size > _MAX_AUDIO_INLINE_BYTES:
         raise RuntimeError(f"Recorded audio cannot reach the participant: {resolved.name} is missing or too large")
     return mime, resolved
+
+
+def _audio_part(mime: str, path: Path) -> dict:
+    clip = MediaClip(kind="audio", mime=mime, data=path.read_bytes())
+    return {"type": "input_audio", "audio_url": clip.data_url()}
 
 
 def _hydrate_audio_outputs(body: dict, allowed_dir: Path | None, audio_window: int = 2) -> None:
@@ -67,19 +74,17 @@ def _hydrate_audio_outputs(body: dict, allowed_dir: Path | None, audio_window: i
         out = item["output"]
         if idx not in keep:
             if isinstance(out, str):
-                item["output"] = "[prior audio attachment archived]"
+                item["output"] = _ARCHIVED_AUDIO
             else:
                 for pidx, _, _ in found:
-                    out[pidx] = {"type": "input_text", "text": "[prior audio attachment archived]"}
+                    out[pidx] = {"type": "input_text", "text": _ARCHIVED_AUDIO}
             continue
         if isinstance(out, str):
             _, mime, path = found[0]
-            b64 = base64.b64encode(path.read_bytes()).decode()
-            item["output"] = [{"type": "input_audio", "audio_url": f"data:{mime};base64,{b64}"}]
+            item["output"] = [_audio_part(mime, path)]
         else:
             for pidx, mime, path in found:
-                b64 = base64.b64encode(path.read_bytes()).decode()
-                out[pidx] = {"type": "input_audio", "audio_url": f"data:{mime};base64,{b64}"}
+                out[pidx] = _audio_part(mime, path)
 
 
 def emit(op, **fields):
@@ -161,7 +166,12 @@ class Runtime:
         @tools.tool()
         async def use(action: dict, intent: str, state: dict | None = None):
             """Take one action. action MUST include kind, e.g. {"kind":"observe"}. State descriptors are strings. Supply the intended result, and for a human, current state with noticed, belief, mood and goal. State values are brief observable descriptors."""
-            return await self.devices[index].use(action, state, intent)
+            device = self.devices[index]
+            try:
+                return await device.use(action, state, intent)
+            except MediaError as exc:
+                self.failures[device.sid] = str(exc)
+                raise
 
         @tools.custom_route("/" + self.token + "/v1/responses", methods=["POST"])
         async def inference(req):
@@ -172,6 +182,8 @@ class Runtime:
                 msg = f"Unexpected device permissions for {sid}"
                 self.failures[sid] = msg
                 return Response(msg, status_code=400)
+            if failure := self.failures.get(sid):
+                return Response(failure, status_code=400)
             self.calls += 1
             if self.calls > self.limit:
                 msg = "inference budget exhausted"

@@ -1,6 +1,11 @@
 import asyncio
+import os
+import shutil
+import signal
+import struct
 import tempfile
 import unittest
+import wave
 from io import BytesIO
 from pathlib import Path
 
@@ -318,6 +323,40 @@ class ScreenTest(unittest.IsolatedAsyncioTestCase):
             _, scrubbed = await d.act(dict(kind="scrub", clip_id="clip-1", at_ms=1000))
             self.assertEqual(color(scrubbed), (220, 38, 38))
 
+    async def test_thinking_passes_before_a_watch_as_before_any_action(self):
+        root = self.fixture(
+            "toast", "<body style='background:white'><script>setTimeout(()=>document.body.style.background='red',3000)</script>"
+        )
+        async with self.pool.open(0, root, dict(surface="browser")) as d:
+            _, png = await d.act(dict(kind="watch", ms=100, think_ms=5000))
+            self.assertEqual(color(png), (255, 0, 0))
+            self.assertEqual(d.last_event["modeled_user_ms"], 5000)
+            with self.assertRaises(ValueError):
+                await d.act(dict(kind="scrub", at_ms=0, think_ms=-1))
+
+    async def test_long_watch_leaves_other_seats_responsive(self):
+        root = self.fixture(
+            "motion",
+            "<canvas id=c width=1000 height=700></canvas><script>let n=0;setInterval(()=>{const x=c.getContext('2d');"
+            "x.fillStyle=`hsl(${n*37},80%,50%)`;x.fillRect((n*53)%900,(n*29)%600,120,90);n++},50)</script>",
+        )
+        async with self.pool.open(0, root, dict(surface="browser")) as d:
+            longest = 0
+
+            async def heartbeat():
+                nonlocal longest
+                loop = asyncio.get_running_loop()
+                while True:
+                    before = loop.time()
+                    await asyncio.sleep(0.01)
+                    longest = max(longest, loop.time() - before)
+
+            beat = asyncio.create_task(heartbeat())
+            await d.act(dict(kind="watch", ms=16000, fps=8, max_frames=9))
+            await asyncio.sleep(0.05)
+            beat.cancel()
+        self.assertLess(longest, 1)
+
     async def test_watch_of_a_live_page_reports_when_frames_were_really_taken(self):
         import time
 
@@ -342,34 +381,41 @@ class ScreenTest(unittest.IsolatedAsyncioTestCase):
         self.assertLess(sampling["duration_ms"], real_ms)
         self.assertLessEqual(sampling["total_frames"], 1 + real_ms / 400)
 
-    async def test_browser_audio_watch_captures_isolated_waveform_when_pulse_available(self):
-        import shutil
-        import struct
-        import wave
-
-        if not (shutil.which("pulseaudio") and shutil.which("pactl") and shutil.which("ffmpeg")):
-            self.skipTest("pulseaudio/ffmpeg only installed in runtime container")
-        root = self.fixture(
+    def sound_page(self):
+        if not shutil.which("pulseaudio"):
+            self.skipTest("pulseaudio only installed in runtime container")
+        return self.fixture(
             "tone",
-            """<body><button id="go" style="width:200px;height:120px">Play</button>
-            <script>
-            document.getElementById('go').onclick = () => {
-              const ctx = new AudioContext();
+            """<body style="margin:0;background:white"><script>
+            const ctx = new AudioContext();
+            setTimeout(() => {
               const osc = ctx.createOscillator();
-              osc.frequency.value = 440;
               osc.connect(ctx.destination);
               osc.start();
-              setTimeout(() => osc.stop(), 1200);
-            };
+              osc.stop(ctx.currentTime + 0.3);
+              document.body.style.background = 'red';
+            }, 1200);
             </script></body>""",
         )
-        async with self.pool.open(2, root, dict(surface="browser", audio=True)) as d:
-            await d.act(dict(kind="tap", x=80, y=60))
-            await d.act(dict(kind="watch", ms=1000, fps=4, strategy="even", max_frames=3))
-            audio_clips = [c for c in d.last_media if c.kind == "audio"]
-            self.assertEqual(len(audio_clips), 1)
-            with wave.open(BytesIO(audio_clips[0].data), "rb") as w:
-                raw = w.readframes(w.getnframes())
-            samples = struct.unpack(f"<{len(raw) // 2}h", raw)
-            peak = max((abs(s) for s in samples), default=0)
-            self.assertGreater(peak, 500)
+
+    async def test_first_watch_hears_a_sound_when_the_screen_shows_it(self):
+        async with self.pool.open(2, self.sound_page(), dict(surface="browser", audio=True)) as d:
+            await d.act(dict(kind="watch", ms=2500, fps=20))
+            seen = next(f.timestamp_ms for f in d._clips["clip-1"].frames if color(f.image) == (255, 0, 0))
+            (clip,) = [c for c in d.last_media if c.kind == "audio"]
+        with wave.open(BytesIO(clip.data), "rb") as w:
+            rate = w.getframerate()
+            samples = struct.unpack(f"<{w.getnframes()}h", w.readframes(w.getnframes()))
+        heard = 1000 * next(i for i, s in enumerate(samples) if abs(s) > 500) / rate
+        self.assertAlmostEqual(heard, seen, delta=250)
+        self.assertAlmostEqual(1000 * len(samples) / rate, d.last_event["sampling"]["duration_ms"], delta=50)
+        self.assertAlmostEqual(clip.duration_ms, 1000 * len(samples) / rate, delta=1)
+        self.assertIn("sound", d.instructions)
+
+    async def test_watch_stops_the_run_when_its_sound_is_lost(self):
+        async with self.pool.open(2, self.sound_page(), dict(surface="browser", audio=True)) as d:
+            for comm in Path("/proc").glob("[0-9]*/comm"):
+                if comm.read_text().strip() == "pulseaudio":
+                    os.kill(int(comm.parent.name), signal.SIGKILL)
+            with self.assertRaises(RuntimeError):
+                await d.act(dict(kind="watch", ms=500))

@@ -10,6 +10,8 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .cli import MODES
+
 PRINCIPLES = """Preserve the user's goal and plausible experience. Keep the research
 question, solution, expected results, privileged details and future requests private.
 Move conditions into setup. Use broad device familiarity, never expertise tailored
@@ -35,8 +37,6 @@ EXAMPLES = {
     "followup": "A new deadline may matter only after the first deliverable.",
     "other": "Review whether the rewritten assignment still lets a user pursue the original goal.",
 }
-
-MODES = ("qa", "feedback")
 
 FEEDBACK_QUESTIONS = (
     "What was this like for you, in your own words?",
@@ -144,11 +144,8 @@ def _need(value):
 
 
 def _draft_needs(config, profile, ask):
-    count = config.get("need_count") or 1
-    if count < 1:
-        raise ValueError("--needs must be at least 1")
     needs = []
-    for _ in range(count):
+    for _ in range(config.get("need_count") or 1):
         needs.append(
             _need(
                 _request(
@@ -172,7 +169,15 @@ wish for either. Return {"need":"...","alternative":"..."}.""",
     return needs
 
 
-def _resolve_needs(config, saved, profile, ask):
+def check_feedback(review, participant_fields=()):
+    """Every field a feedback report or analysis reads must be usable before any session is paid for."""
+    for field in ("intent", "surface", *participant_fields):
+        _text(review.get(field), field)
+    if review.get("non_goals") not in (None, ""):
+        _text(review["non_goals"], "non_goals")
+
+
+def _purpose(config, saved):
     given = {k: config[k] for k in ("need", "alternative") if config.get(k)} or (saved or {}).get("need")
     mode = config.get("mode") or "qa"
     if mode not in MODES:
@@ -187,13 +192,15 @@ def _resolve_needs(config, saved, profile, ask):
         return {"mode": mode}
     if config.get("participant", "human") != "human":
         raise ValueError("Feedback mode needs a simulated person. Developer-agent participants run in QA mode.")
-    _text(config.get("intent"), "intent")
+    check_feedback(config)
+    if (config.get("need_count") or 1) < 1:
+        raise ValueError("--needs must be at least 1")
     if given:
         if config.get("need_count"):
             raise ValueError("--needs drafts new needs. Omit it when the profile or scenario already has one.")
         source = "scenario" if config.get("need") else "profile"
         return {"mode": mode, "needs": [_need(given)], "need_source": source}
-    return {"mode": mode, "needs": _draft_needs(config, profile, ask), "need_source": "drafted by Truman"}
+    return {"mode": mode, "need_source": "drafted by Truman"}
 
 
 def for_participant(review, index):
@@ -203,18 +210,17 @@ def for_participant(review, index):
 
 def prepare(config, ask, profile_store: Path | None = None):
     participant = config.get("participant", "human")
-    profile_version = None
-    saved = None
+    if participant not in ("human", "agent"):
+        raise ValueError("Participant must be human or agent")
+    profile = config.get("profile") if participant == "human" else None
+    saved = load_profile(profile, profile_store) if profile and profile_store is not None else None
+    purpose = _purpose(config, saved)
+    if saved:
+        profile = saved["model_profile"]
+        config = {**config, "audience": config.get("audience") or saved["audience"]}
     if participant == "agent":
         profile = ""
-    elif participant == "human":
-        profile = config.get("profile")
-        if profile and profile_store is not None:
-            saved = load_profile(profile, profile_store)
-            if saved:
-                profile = saved["model_profile"]
-                profile_version = {"name": saved["name"], "version": saved["version"]}
-                config = {**config, "audience": config.get("audience") or saved["audience"]}
+    else:
         if not profile:
             reply = _request(
                 ask,
@@ -229,14 +235,15 @@ Do not invent prior knowledge.""",
             )
             profile = reply.get("model_profile")
         profile = _text(profile, "model_profile")
-    else:
-        raise ValueError("Participant must be human or agent")
-    purpose = _resolve_needs(config, saved, profile, ask)
-    if purpose["mode"] == "feedback" and not config.get("followup"):
-        purpose["return_visit"] = True
+    if purpose["mode"] == "feedback":
+        if "needs" not in purpose:
+            purpose["needs"] = _draft_needs(config, profile, ask)
+        if not config.get("followup"):
+            purpose["return_visit"] = True
     reviewed = _review(
         {
-            **config,
+            # The censor rewrites needs, so the wording it was given must not stay beside them.
+            **{k: v for k, v in config.items() if k not in ("need", "alternative")},
             **purpose,
             "participant": participant,
             "model_profile": profile,
@@ -247,8 +254,8 @@ Do not invent prior knowledge.""",
     )
     if purpose.get("return_visit"):
         reviewed["followup"] = RETURN_VISIT
-    if profile_version:
-        reviewed["profile_version"] = profile_version
+    if saved:
+        reviewed["profile_version"] = {"name": saved["name"], "version": saved["version"]}
     return reviewed
 
 

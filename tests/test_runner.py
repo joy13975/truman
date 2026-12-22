@@ -329,6 +329,53 @@ class Capacity(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(RuntimeError):
                 _hydrate_audio_outputs(body, Path(d))
 
+    async def test_lost_recording_ends_the_session_as_a_device_fault(self):
+        import io
+        import json
+        import shutil
+        from contextlib import AsyncExitStack, redirect_stdout
+
+        if not shutil.which("opencode"):
+            self.skipTest("opencode binary not installed on host")
+
+        from truman.media import MediaError
+        from truman.runner import Session
+        from truman.runtime import Runtime
+
+        class Silent:
+            async def act(self, action):
+                raise MediaError("Recorded 0 of 500 ms of sound")
+
+        class Link:
+            calls = 0
+
+            async def call(self, op, **data):
+                self.calls += 1
+                args = json.dumps({"action": {"kind": "watch"}, "intent": "Listen"})
+                item = dict(
+                    id="fc_1", type="function_call", status="completed", call_id="call_1", name="seat0_use", arguments=args
+                )
+                done = {"id": "r1", "status": "completed", "model": "m", "usage": {"total_tokens": 5}, "output": [item]}
+                events = [
+                    {"type": "response.created", "response": {**done, "status": "in_progress", "output": []}},
+                    {"type": "response.output_item.added", "output_index": 0, "item": {**item, "arguments": ""}},
+                    {"type": "response.function_call_arguments.done", "item_id": "fc_1", "output_index": 0, "arguments": args},
+                    {"type": "response.output_item.done", "output_index": 0, "item": item},
+                    {"type": "response.completed", "response": done},
+                ]
+                return "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events)
+
+        link = Link()
+        with redirect_stdout(io.StringIO()):
+            async with AsyncExitStack() as stack:
+                rt = Runtime(link, slots=1, limit=6)
+                await rt.start(stack)
+                sid = await rt.new("seat0")
+                session = rt.devices[0] = Session(sid, Silent(), {"participant": "agent"}, None)
+                with self.assertRaisesRegex(RuntimeError, "0 of 500 ms"):
+                    await rt.prompt(sid, "Use seat0_use.")
+        self.assertEqual((session.interrupted, session.stop_reason, link.calls), (True, "device_fault", 1))
+
     async def test_opencode_mcp_audio_reaches_inference_as_input_audio(self):
         import base64
         import json

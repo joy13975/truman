@@ -2,19 +2,22 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import math
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Sequence
-from dataclasses import dataclass
+import wave
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Literal
 
 VALID_MODALITIES = frozenset({"text", "image", "audio", "video"})
 SAMPLING_STRATEGIES = ("even", "change", "hybrid")
+MAX_SAMPLED_FRAMES = 9
 
 _MIME_EXTENSIONS = {
     "image/png": ".png",
@@ -31,13 +34,16 @@ _MIME_EXTENSIONS = {
 }
 
 
+class MediaError(RuntimeError):
+    """A recording failed or cannot be delivered intact, so the session must stop."""
+
+
 @dataclass(frozen=True)
 class MediaClip:
     kind: Literal["image", "audio", "video"]
     mime: str
     data: bytes
     duration_ms: int | None = None
-    fps: float | None = None
     timestamps_ms: tuple[int, ...] = ()
     label: str = ""
     clip_id: str | None = None
@@ -47,6 +53,23 @@ class MediaClip:
             return _MIME_EXTENSIONS[self.mime]
         subtype = self.mime.split("/", 1)[-1].split(";", 1)[0].strip().lower()
         return f".{subtype}" if subtype.isalnum() else ".bin"
+
+    def base64(self) -> str:
+        return base64.b64encode(self.data).decode()
+
+    def data_url(self) -> str:
+        return f"data:{self.mime};base64,{self.base64()}"
+
+    def record(self, path: str) -> dict[str, Any]:
+        return {
+            "kind": self.kind,
+            "mime": self.mime,
+            "path": path,
+            "label": self.label,
+            "duration_ms": self.duration_ms,
+            "timestamps_ms": list(self.timestamps_ms),
+            "clip_id": self.clip_id,
+        }
 
 
 @dataclass(frozen=True)
@@ -61,8 +84,6 @@ class SampledFrames:
     frames: tuple[FrameSample, ...]
     total_frames: int
     duration_ms: int
-    selected_indices: tuple[int, ...]
-    change_scores: tuple[float, ...]
 
 
 def _require_pil():
@@ -76,31 +97,23 @@ def _require_pil():
 def _require_binary(name: str) -> str:
     path = shutil.which(name)
     if not path:
-        raise RuntimeError(f"{name} is required on PATH for video/audio extraction")
+        raise MediaError(f"{name} is required on PATH to read recorded video or audio")
     return path
 
 
-def _luma_grid(image_bytes: bytes, size: int = 64) -> bytes:
+def _luma_grid(image_bytes: bytes) -> Any:
     Image, _, _ = _require_pil()
     with Image.open(BytesIO(image_bytes)) as img:
-        return img.convert("L").resize((size, size), Image.Resampling.BILINEAR).tobytes()
+        return img.convert("L").resize((64, 64), Image.Resampling.BILINEAR)
 
 
-def _frame_distance(a: bytes, b: bytes, size: int = 64, tiles: int = 8) -> float:
+def _frame_distance(a: Any, b: Any) -> float:
     """Blend global MAD with max tile MAD so localized UI flashes register clearly."""
-    total = 0
-    tile_step = size // tiles
-    tile_sums = [0] * (tiles * tiles)
-    for idx, (pa, pb) in enumerate(zip(a, b)):
-        diff = abs(pa - pb)
-        total += diff
-        ty = (idx // size) // tile_step
-        tx = (idx % size) // tile_step
-        tile_sums[ty * tiles + tx] += diff
-    global_mad = total / (size * size * 255.0)
-    tile_area = tile_step * tile_step * 255.0
-    max_tile_mad = max(tile_sums) / tile_area
-    return 0.3 * global_mad + 0.7 * max_tile_mad
+    from PIL import Image, ImageChops
+
+    tiles = ImageChops.difference(a, b).convert("F").resize((8, 8), Image.Resampling.BOX)
+    tiles = memoryview(tiles.tobytes()).cast("f")
+    return (0.3 * sum(tiles) / len(tiles) + 0.7 * max(tiles)) / 255
 
 
 def _even_indices(count: int, k: int) -> list[int]:
@@ -111,31 +124,69 @@ def _even_indices(count: int, k: int) -> list[int]:
     return [round(i * (count - 1) / (k - 1)) for i in range(k)]
 
 
-def _novelty_to_selected(idx: int, selected: set[int], grids: list[bytes]) -> float:
-    return min(_frame_distance(grids[idx], grids[s]) for s in selected)
-
-
-def _backfill_gaps(selected: set[int], count: int, k: int, ordered: list[FrameSample]) -> None:
-    while len(selected) < min(k, count):
+def _backfill_gaps(selected: set[int], k: int, ordered: list[FrameSample]) -> None:
+    while len(selected) < k:
         s_list = sorted(selected)
+        left, right = max(
+            ((a, b) for a, b in zip(s_list, s_list[1:]) if b - a > 1),
+            key=lambda gap: ordered[gap[1]].timestamp_ms - ordered[gap[0]].timestamp_ms,
+        )
+        selected.add((left + right) // 2)
+
+
+def _changed_indices(ordered: list[FrameSample], k: int, *, reserve_gaps: bool) -> list[int]:
+    count = len(ordered)
+    if k == 1:
+        return [count - 1]
+    grids = [_luma_grid(f.image) for f in ordered]
+    scores = [0.0] + [_frame_distance(grids[i - 1], grids[i]) for i in range(1, count)]
+    novelty = [math.inf] * count
+    selected: set[int] = set()
+
+    def select(chosen: int) -> None:
+        selected.add(chosen)
+        for idx, grid in enumerate(grids):
+            novelty[idx] = min(novelty[idx], _frame_distance(grid, grids[chosen]))
+
+    select(0)
+    select(count - 1)
+    budget = k - 2
+    min_gap = 0
+    if reserve_gaps:
+        budget -= max(1, budget // 3) if budget >= 2 else 0
+        min_gap = (ordered[-1].timestamp_ms - ordered[0].timestamp_ms) // (k * 2)
+    for _ in range(budget):
         best_idx = None
-        best_gap = -1
-        for left, right in zip(s_list, s_list[1:]):
-            if right - left <= 1:
+        best_val = 1e-4
+        for idx in range(1, count - 1):
+            if idx in selected or any(
+                abs(ordered[idx].timestamp_ms - ordered[s].timestamp_ms) < min_gap for s in selected
+            ):
                 continue
-            mid = (left + right) // 2
-            gap = ordered[right].timestamp_ms - ordered[left].timestamp_ms
-            if gap > best_gap:
-                best_gap = gap
-                best_idx = mid
-        if best_idx is None:
-            for candidate in range(count):
-                if candidate not in selected:
-                    best_idx = candidate
-                    break
+            # Combine transition spike and visual novelty so brief flash-ON beats flash-OFF.
+            val = novelty[idx] * (0.25 + scores[idx])
+            if val > best_val:
+                best_val = val
+                best_idx = idx
         if best_idx is None:
             break
-        selected.add(best_idx)
+        select(best_idx)
+    _backfill_gaps(selected, k, ordered)
+    return sorted(selected)
+
+
+def _check_strategy(strategy: str) -> str:
+    if strategy not in SAMPLING_STRATEGIES:
+        raise ValueError(f"Unsupported sampling strategy: {strategy}. Choose from {SAMPLING_STRATEGIES}")
+    return strategy
+
+
+def sampling_options(action: dict[str, Any], strategy: str, max_frames: int) -> tuple[str, int]:
+    """Read the participant's sampling choice over the device's defaults."""
+    return (
+        _check_strategy(str(action.get("strategy") or strategy)),
+        min(MAX_SAMPLED_FRAMES, max(1, int(action.get("max_frames") or max_frames))),
+    )
 
 
 def sample_frames(
@@ -143,67 +194,23 @@ def sample_frames(
     *,
     strategy: str = "hybrid",
     max_frames: int = 6,
-    min_gap_ms: int = 0,
 ) -> SampledFrames:
-    if strategy not in SAMPLING_STRATEGIES:
-        raise ValueError(f"Unsupported sampling strategy: {strategy}. Choose from {SAMPLING_STRATEGIES}")
+    _check_strategy(strategy)
     if max_frames < 1:
         raise ValueError("max_frames must be >= 1")
     if not frames:
         raise ValueError("frames must be non-empty")
 
     ordered = sorted(frames, key=lambda f: f.timestamp_ms)
-    count = len(ordered)
-    duration_ms = max(0, ordered[-1].timestamp_ms - ordered[0].timestamp_ms)
-    grids = [_luma_grid(f.image) for f in ordered]
-    scores = [0.0] + [_frame_distance(grids[i - 1], grids[i]) for i in range(1, count)]
-
-    if max_frames >= count:
-        chosen = list(range(count))
-    elif strategy == "even":
-        chosen = _even_indices(count, max_frames)
+    if strategy == "even" or max_frames >= len(ordered):
+        chosen = _even_indices(len(ordered), max_frames)
     else:
-        selected: set[int] = {count - 1} if max_frames == 1 else {0, count - 1}
-        remaining = max_frames - len(selected)
-        gap_reserve = max(1, remaining // 3) if (strategy == "hybrid" and remaining >= 2) else 0
-        change_budget = remaining - gap_reserve
-        eff_min_gap = (
-            min_gap_ms
-            if min_gap_ms > 0
-            else (duration_ms // (max_frames * 2) if strategy == "hybrid" and duration_ms > 0 else 0)
-        )
-
-        for _ in range(change_budget):
-            best_idx = None
-            best_val = 0.0
-            for idx in range(1, count - 1):
-                if idx in selected:
-                    continue
-                if eff_min_gap > 0 and any(
-                    abs(ordered[idx].timestamp_ms - ordered[s].timestamp_ms) < eff_min_gap
-                    for s in selected
-                ):
-                    continue
-                novelty = _novelty_to_selected(idx, selected, grids)
-                # Combine transition spike and visual novelty so brief flash-ON beats flash-OFF.
-                val = novelty * (0.25 + scores[idx])
-                if val > best_val:
-                    best_val = val
-                    best_idx = idx
-            if best_idx is None or best_val < 1e-4:
-                break
-            selected.add(best_idx)
-
-        _backfill_gaps(selected, count, max_frames, ordered)
-        chosen = sorted(selected)
-
+        chosen = _changed_indices(ordered, max_frames, reserve_gaps=strategy == "hybrid")
     return SampledFrames(
         strategy=strategy,
         frames=tuple(ordered[i] for i in chosen),
-        total_frames=count,
-        duration_ms=duration_ms,
-        selected_indices=tuple(chosen),
-        change_scores=tuple(round(s, 5) for s in scores),
+        total_frames=len(ordered),
+        duration_ms=ordered[-1].timestamp_ms - ordered[0].timestamp_ms,
     )
 
 
@@ -226,7 +233,6 @@ def render_storyboard(
     sampled: SampledFrames,
     *,
     thumb_width: int = 360,
-    cols: int | None = None,
 ) -> bytes:
     """Render timestamped reading-order contact sheet PNG for image-only model video inspection."""
     Image, ImageDraw, ImageFont = _require_pil()
@@ -243,7 +249,7 @@ def render_storyboard(
             decoded.append((sample.timestamp_ms, rgb.resize((thumb_width, th), Image.Resampling.LANCZOS)))
 
     n = len(decoded)
-    grid_cols = cols or (1 if n == 1 else 2 if n <= 4 else 3)
+    grid_cols = 1 if n == 1 else 2 if n <= 4 else 3
     grid_rows = math.ceil(n / grid_cols)
     cell_w = thumb_width
     cell_h = max(im.height for _, im in decoded)
@@ -284,7 +290,7 @@ def probe_video(video_path: Path) -> dict[str, Any]:
             "-v",
             "error",
             "-show_entries",
-            "format=duration:stream=codec_type,width,height,r_frame_rate",
+            "format=duration:stream=codec_type",
             "-of",
             "json",
             str(video_path),
@@ -294,18 +300,30 @@ def probe_video(video_path: Path) -> dict[str, Any]:
         check=False,
     )
     if res.returncode != 0:
-        raise RuntimeError(f"ffprobe failed on {video_path}: {res.stderr.strip()}")
+        raise MediaError(f"ffprobe failed on {video_path}: {res.stderr.strip()}")
     payload = json.loads(res.stdout)
-    streams = payload.get("streams") or []
-    vstream = next((s for s in streams if s.get("codec_type") == "video"), None)
-    astream = next((s for s in streams if s.get("codec_type") == "audio"), None)
     dur_s = float((payload.get("format") or {}).get("duration") or 0.0)
     return {
         "duration_ms": round(dur_s * 1000),
-        "width": int(vstream["width"]) if vstream and vstream.get("width") else None,
-        "height": int(vstream["height"]) if vstream and vstream.get("height") else None,
-        "has_audio": astream is not None,
+        "has_audio": any(s.get("codec_type") == "audio" for s in payload.get("streams") or []),
     }
+
+
+def _measured(clip: MediaClip) -> MediaClip:
+    """Replace whatever duration a sound claims with the length of the sound it holds."""
+    if clip.kind != "audio":
+        return clip
+    try:
+        with wave.open(BytesIO(clip.data)) as wav:
+            size = wav.getnchannels() * wav.getsampwidth()
+            # A WAV written to a pipe carries a placeholder frame count, so count what is there.
+            seconds = len(wav.readframes(wav.getnframes())) / size / wav.getframerate()
+        return replace(clip, duration_ms=round(1000 * seconds))
+    except (wave.Error, EOFError):
+        with tempfile.NamedTemporaryFile(suffix=clip.extension()) as f:
+            f.write(clip.data)
+            f.flush()
+            return replace(clip, duration_ms=probe_video(Path(f.name))["duration_ms"])
 
 
 def extract_frames(
@@ -333,7 +351,7 @@ def extract_frames(
         cmd.extend(["-vf", vf, out_pattern])
         res = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if res.returncode != 0:
-            raise RuntimeError(f"ffmpeg frame extraction failed: {res.stderr.strip()}")
+            raise MediaError(f"ffmpeg frame extraction failed: {res.stderr.strip()}")
         files = sorted(Path(tmp).glob("f_*.png"))
         step_ms = 1000.0 / fps
         return [
@@ -367,7 +385,7 @@ def extract_frame_at(video_path: Path, at_ms: int) -> FrameSample:
         check=False,
     )
     if res.returncode != 0 or not res.stdout:
-        raise RuntimeError(f"ffmpeg single-frame scrub failed at {at_ms}ms: {res.stderr.decode(errors='replace')}")
+        raise MediaError(f"ffmpeg single-frame scrub failed at {at_ms}ms: {res.stderr.decode(errors='replace')}")
     return FrameSample(timestamp_ms=at_ms, image=res.stdout)
 
 
@@ -376,10 +394,8 @@ def extract_audio(
     *,
     start_ms: int | None = None,
     end_ms: int | None = None,
-    sample_rate: int = 16000,
 ) -> MediaClip | None:
-    info = probe_video(video_path)
-    if not info["has_audio"]:
+    if not probe_video(video_path)["has_audio"]:
         return None
     ffmpeg = _require_binary("ffmpeg")
     start_offset = max(0, start_ms or 0)
@@ -390,12 +406,11 @@ def extract_audio(
     if end_ms is not None:
         dur = max(1, end_ms - start_offset)
         cmd.extend(["-t", f"{dur / 1000:.3f}"])
-    cmd.extend(["-vn", "-ac", "1", "-ar", str(sample_rate), "-f", "wav", "pipe:1"])
+    cmd.extend(["-vn", "-ac", "1", "-ar", "16000", "-f", "wav", "pipe:1"])
     res = subprocess.run(cmd, capture_output=True, check=False)
     if res.returncode != 0 or not res.stdout:
-        raise RuntimeError(f"ffmpeg audio extraction failed: {res.stderr.decode(errors='replace')}")
-    dur_ms = (end_ms - start_offset) if end_ms is not None else info["duration_ms"]
-    return MediaClip(kind="audio", mime="audio/wav", data=res.stdout, duration_ms=max(0, dur_ms), label="audio")
+        raise MediaError(f"ffmpeg audio extraction failed: {res.stderr.decode(errors='replace')}")
+    return _measured(MediaClip(kind="audio", mime="audio/wav", data=res.stdout, label="audio"))
 
 
 def scrub_clip(
@@ -480,10 +495,11 @@ def scrub_clip(
                 label=f"scrub-end@{sampled.frames[-1].timestamp_ms}ms",
             )
         )
-    if include_audio and video_path is not None:
-        audio = extract_audio(video_path, start_ms=start_ms, end_ms=end_ms)
-        if audio is not None:
-            clips.append(audio)
+    if include_audio:
+        audio = extract_audio(video_path, start_ms=start_ms, end_ms=end_ms) if video_path is not None else None
+        if audio is None:
+            raise ValueError("This clip has no sound to scrub")
+        clips.append(audio)
     return clips, {
         "mode": "range",
         "start_ms": start_ms,
@@ -492,3 +508,147 @@ def scrub_clip(
         "total_frames": sampled.total_frames,
         "timestamps_ms": timestamps,
     }
+
+
+@dataclass(frozen=True)
+class Recording:
+    frames: tuple[FrameSample, ...]
+    video_path: Path | None
+
+
+@dataclass(frozen=True)
+class Delivery:
+    clips: tuple[MediaClip, ...]
+    meta: dict[str, Any]
+    text: str = ""
+    limit: str | None = None
+
+    @property
+    def screen(self) -> MediaClip | None:
+        """What the participant is left looking at."""
+        return next((c for c in reversed(self.clips) if c.kind == "image"), None)
+
+
+def deliver(
+    recordings: dict[str, Recording],
+    clips: Sequence[MediaClip],
+    frames: Sequence[FrameSample] = (),
+    *,
+    strategy: str,
+    max_frames: int,
+    modalities: frozenset[str],
+    archive: Callable[[MediaClip], Path] | None = None,
+    fps: float = 10.0,
+) -> Delivery:
+    """Turn everything one action recorded into what the participant receives. A clip is delivered or raises."""
+    video, *extra = [c for c in clips if c.kind == "video"] or [None]
+    if extra:
+        raise MediaError(f"One action returned {len(extra) + 1} videos and only one can be delivered")
+    rest = [_measured(c) for c in clips if c.kind != "video"]
+    if video is None and not frames:
+        return Delivery(tuple(rest), {})
+
+    clip_id = (video.clip_id if video else None) or f"clip-{len(recordings) + 1}"
+    video_path = info = None
+    if video is not None:
+        video_path = archive(video)
+        info = probe_video(video_path)
+        if "video" in modalities:
+            recordings[clip_id] = Recording(tuple(frames), video_path)
+            raw = replace(video, clip_id=clip_id, duration_ms=info["duration_ms"])
+            return Delivery((raw, *rest), {"clip_id": clip_id})
+        frames = frames or extract_frames(video_path, fps=fps)
+        if not frames:
+            raise MediaError(f"Video {clip_id} yielded no decodable frames")
+    recordings[clip_id] = Recording(tuple(frames), video_path)
+
+    sampled = sample_frames(frames, strategy=strategy, max_frames=max_frames)
+    timestamps = tuple(f.timestamp_ms for f in sampled.frames)
+    share = f"{len(sampled.frames)}/{sampled.total_frames}"
+    limit = f"Video {clip_id} ({sampled.duration_ms}ms) sampled to {share} frames via '{strategy}' strategy"
+    if info and info["has_audio"] and not any(c.kind == "audio" for c in rest):
+        if "audio" in modalities:
+            rest.append(extract_audio(video_path))
+        else:
+            limit += ", without its sound"
+    if not any(c.kind == "image" for c in rest):
+        rest.append(
+            MediaClip(
+                kind="image",
+                mime="image/png",
+                data=sampled.frames[-1].image,
+                timestamps_ms=timestamps[-1:],
+                label="final-frame",
+                clip_id=clip_id,
+            )
+        )
+    board = MediaClip(
+        kind="image",
+        mime="image/png",
+        data=render_storyboard(sampled),
+        duration_ms=sampled.duration_ms,
+        timestamps_ms=timestamps,
+        label=f"storyboard-{strategy}",
+        clip_id=clip_id,
+    )
+    return Delivery(
+        (board, *rest),
+        {
+            "clip_id": clip_id,
+            "sampling": {
+                "strategy": strategy,
+                "total_frames": sampled.total_frames,
+                "duration_ms": sampled.duration_ms,
+                "timestamps_ms": list(timestamps),
+            },
+        },
+        text=(
+            f"[clip_id={clip_id} duration={sampled.duration_ms}ms strategy={strategy} "
+            f"sampled={share} at {', '.join(f'{t}ms' for t in timestamps)}; "
+            f"scrub with kind='scrub' clip_id='{clip_id}' at_ms=... or start_ms=... end_ms=...]"
+        ),
+        limit=limit,
+    )
+
+
+def scrub_recording(
+    recordings: dict[str, Recording], action: dict[str, Any], *, modalities: frozenset[str]
+) -> Delivery:
+    """Answer a scrub action from what the session already recorded."""
+    if not recordings:
+        raise ValueError("No recorded video clip available to scrub")
+    clip_id = str(action.get("clip_id") or list(recordings)[-1])
+    recording = recordings.get(clip_id)
+    if recording is None:
+        raise ValueError(f"Unknown clip_id: {clip_id}. Available: {sorted(recordings)}")
+    if action.get("include_audio") and "audio" not in modalities:
+        raise ValueError("This session cannot receive sound")
+    strategy, max_frames = sampling_options(action, "even", 4)
+    at_ms, start_ms, end_ms = (
+        int(action[k]) if action.get(k) is not None else None for k in ("at_ms", "start_ms", "end_ms")
+    )
+    clips, meta = scrub_clip(
+        source_frames=recording.frames,
+        video_path=recording.video_path,
+        at_ms=at_ms,
+        start_ms=start_ms,
+        end_ms=end_ms,
+        strategy=strategy,
+        max_frames=max_frames,
+        include_audio=bool(action.get("include_audio")),
+    )
+    stamps = ", ".join(f"{t}ms" for t in meta["timestamps_ms"])
+    return Delivery(
+        tuple(clips),
+        {"clip_id": clip_id, "scrub": meta},
+        text=f"Scrubbed {clip_id} ({meta['mode']}): frame(s) at {stamps}.",
+    )
+
+
+def mcp_content(clip: MediaClip) -> Any:
+    from mcp.types import AudioContent, ImageContent
+
+    content = {"image": ImageContent, "audio": AudioContent}.get(clip.kind)
+    if content is None:
+        raise MediaError(f"MCP cannot carry a raw {clip.kind} clip")
+    return content(type=clip.kind, data=clip.base64(), mimeType=clip.mime)

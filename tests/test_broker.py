@@ -102,11 +102,11 @@ sys.exit("root failure")""",
             {"slug": "text-only", "score": 40, "cost": 0.8, "effort": "medium", "aa_version": "v4"},
             {"slug": "max-only", "score": 55, "cost": 0.9, "effort": "max", "aa_version": "v4"},
         ]
-        picked = select_candidates(models, benchmarks, visual=True)
+        picked = select_candidates(models, benchmarks, modalities={"image"})
         self.assertEqual([m["slug"] for m in picked["frontier"]], ["frontier-low", "frontier-high"])
         mixed = [*benchmarks, {"slug": "frontier-low", "score": 36, "cost": 1.0, "effort": "medium", "aa_version": "v5"}]
         with self.assertRaises(ValueError):
-            select_candidates(models, mixed, visual=True)
+            select_candidates(models, mixed, modalities={"image"})
 
     def test_custom_endpoint_validates_live_capabilities_when_models_route_exists(self):
         import os
@@ -129,9 +129,9 @@ sys.exit("root failure")""",
         ]
         env = {"TRUMAN_ENDPOINT": "https://api.example/v1", "TRUMAN_KEY": "k", "TRUMAN_MODEL": "custom-text"}
         with patch.dict(os.environ, env, clear=False), patch("truman.broker.fetch_models", return_value=models):
-            self.assertEqual(provider(visual=False)[2], "custom-text")
+            self.assertEqual(provider()[2], "custom-text")
             with self.assertRaises(ValueError):
-                provider(visual=True)
+                provider(modalities={"image"})
             with self.assertRaises(ValueError):
                 provider(modalities=("image", "audio"))
             self.assertEqual(

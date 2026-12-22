@@ -1,6 +1,8 @@
 import asyncio
 import base64
+import io
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -16,6 +18,7 @@ from truman import (
     IsolationAttestation,
     IsolationError,
     MediaClip,
+    MediaError,
     ModalityError,
     ResponsesExecutor,
     build_report_digest,
@@ -28,6 +31,33 @@ from truman import (
 PNG = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
 )
+
+
+def _solid(color):
+    from PIL import Image
+
+    out = io.BytesIO()
+    Image.new("RGB", (160, 90), color).save(out, format="PNG")
+    return out.getvalue()
+
+
+def _center(png):
+    from PIL import Image
+
+    with Image.open(io.BytesIO(png)) as img:
+        return img.convert("RGB").getpixel((img.width // 2, img.height // 2))
+
+
+class _Returns(Device):
+    brokered_scope = True
+
+    def __init__(self, **observation):
+        self.observation = observation
+        self.commands = []
+
+    async def act(self, command):
+        self.commands.append(command)
+        return DeviceObservation(**self.observation)
 
 
 class _RecordingDevice(Device):
@@ -409,8 +439,78 @@ class SDKTest(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue((Path(tmp) / "ses_mcp/screen-1.png").is_file())
             await dev.close()
 
+    def session(self, device, *supported):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        events = []
+        session = DeviceSession(
+            "ses",
+            device,
+            seed=1,
+            human=False,
+            out_dir=Path(folder.name),
+            emit=events.append,
+            supported_modalities=frozenset({"text", *supported}),
+        )
+        return session, events, Path(folder.name)
+
+    async def test_screen_returned_beside_motion_is_delivered_and_archived(self):
+        red, blue = _solid((200, 0, 0)), _solid((0, 0, 200))
+        burst = [FrameSample(timestamp_ms=i * 100, image=blue) for i in range(4)]
+        extra = MediaClip(kind="image", mime="image/png", data=_solid((0, 200, 0)), label="map")
+        session, events, out = self.session(_Returns(image=red, video_frames=burst, media=[extra]), "image")
+        obs = await session.use({"kind": "tap"}, "Tap")
+        self.assertEqual(obs.image, red)
+        self.assertEqual((out / events[-1]["image"]).read_bytes(), red)
+        for clip in (red, extra.data):
+            self.assertIn(clip, [c.data for c in obs.media])
+            self.assertIn(clip, [p.read_bytes() for p in out.rglob("*.png")])
+
+    async def test_undeliverable_recording_stops_the_session_instead_of_blaming_the_action(self):
+        unreadable = MediaClip(kind="video", mime="video/mp4", data=b"not a video")
+        session, events, _ = self.session(_Returns(media=[unreadable]), "image")
+        with self.assertRaises(MediaError):
+            await session.use({"kind": "tap"}, "Tap")
+        self.assertTrue(session.interrupted)
+        self.assertEqual(events[-1]["op"], "interrupted")
+
+    async def test_unusable_sampling_choice_is_refused_before_the_device_acts(self):
+        burst = [FrameSample(timestamp_ms=i * 100, image=PNG) for i in range(4)]
+        device = _Returns(video_frames=burst)
+        session, events, _ = self.session(device, "image")
+        with self.assertRaises(ValueError):
+            await session.use({"kind": "tap", "strategy": "smart"}, "Tap")
+        self.assertEqual((device.commands, events), ([], []))
+
+    async def test_video_reaches_a_participant_over_mcp(self):
+        try:
+            import httpx
+            import mcp  # noqa: F401
+        except ImportError:
+            self.skipTest("mcp only installed in runtime container")
+        if not shutil.which("ffmpeg"):
+            self.skipTest("ffmpeg not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            mp4 = Path(tmp) / "clip.mp4"
+            subprocess.run(
+                ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=duration=1:size=160x90:rate=10", mp4], check=True
+            )
+            clip = MediaClip(kind="video", mime="video/mp4", data=mp4.read_bytes())
+        session, _, _ = self.session(_Returns(text="clip", media=[clip]), "image", "video")
+        async with serve_device_mcp(session) as url, httpx.AsyncClient() as client:
+            res = await client.post(
+                url,
+                headers={"Accept": "application/json, text/event-stream"},
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "use", "arguments": {"action": {"kind": "watch"}, "intent": "Watch"}},
+                },
+            )
+        self.assertIn("image", [c["type"] for c in res.json()["result"]["content"]])
+
     async def test_modality_handshake_fails_loud_and_av_storyboard_scrub_and_window_work(self):
-        import io
         import wave
 
         buf = io.BytesIO()
@@ -556,14 +656,15 @@ class SDKTest(unittest.IsolatedAsyncioTestCase):
                     seeds=[2],
                 )
                 self.assertEqual(rep["status"], "completed")
-                # Turn 2 received storyboard image + final image + input_audio with audio_url
                 t2_outputs = [m for m in received[1]["input"] if m.get("type") == "function_call_output"]
                 t2_types = [p["type"] for p in t2_outputs[0]["output"]]
                 self.assertIn("input_audio", t2_types)
                 self.assertEqual(t2_types.count("input_image"), 2)
                 audio_part = next(p for p in t2_outputs[0]["output"] if p["type"] == "input_audio")
                 self.assertTrue(audio_part["audio_url"].startswith("data:audio/wav;base64,"))
-                # Turn 4 with media_window=1 compacted earlier media outputs while keeping latest
+                scrubbed = next(m for m in received[2]["input"] if m.get("call_id") == "c2" and "output" in m)
+                (frame,) = [p["image_url"] for p in scrubbed["output"] if p["type"] == "input_image"]
+                self.assertEqual(_center(base64.b64decode(frame.split(",", 1)[1])), (220, 38, 38))
                 t4_outputs = [m for m in received[3]["input"] if m.get("type") == "function_call_output"]
                 self.assertFalse(any(p["type"] in ("input_image", "input_audio") for p in t4_outputs[0]["output"]))
                 self.assertTrue(any(p["type"] == "input_image" for p in t4_outputs[2]["output"]))
@@ -571,8 +672,9 @@ class SDKTest(unittest.IsolatedAsyncioTestCase):
                 media_kinds = [m["kind"] for m in digest["sessions"][0]["media"]]
                 self.assertIn("audio", media_kinds)
                 self.assertIn("image", media_kinds)
+                sound = next(m for m in digest["sessions"][0]["media"] if m["kind"] == "audio")
+                self.assertEqual(sound["duration_ms"], 50)
 
-                # Verify scrub also works via MCP AudioContent + ImageContent
                 events = []
                 dev2 = _AVDevice()
                 await dev2.open()

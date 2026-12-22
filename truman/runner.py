@@ -10,6 +10,7 @@ from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from pathlib import Path
 
 from .cli import RUN_LIMITS, SELF_LIMITS, access
+from .media import MediaClip, MediaError, mcp_content
 from .prepare import for_participant
 from .sdk import (
     build_participant_prompt,
@@ -113,7 +114,7 @@ class Session:
         self.closed = False
 
     async def use(self, action, state, intent):
-        from mcp.types import AudioContent, ImageContent, TextContent
+        from mcp.types import TextContent
 
         from .runtime import emit
 
@@ -137,7 +138,13 @@ class Session:
                     await self.device.disconnect()
                 emit("interrupted", **info, reason="Device disconnected externally")
                 return "Device disconnected externally. Stop now."
-            text, png = await self.device.act(action)
+            try:
+                text, png = await self.device.act(action)
+            except MediaError as exc:
+                self.interrupted = True
+                self.stop_reason = "device_fault"
+                emit("interrupted", **info, reason=str(exc))
+                raise
             if names := getattr(self.device, "last_event", {}).get("downloads"):
                 self.downloads.update(snapshot(self.device.root, self.sid, "downloads", names))
             if self.family and self.family.active:
@@ -148,28 +155,14 @@ class Session:
             media_records = []
             for idx, clip in enumerate(getattr(self.device, "last_media", ()) or ()):
                 rel = f"{self.sid}/{clip.kind}-{self.step}-{idx}{clip.extension()}"
-                encoded = base64.b64encode(clip.data).decode()
-                emit("file", path=rel, data=encoded)
-                media_records.append(
-                    {
-                        "kind": clip.kind,
-                        "mime": clip.mime,
-                        "path": rel,
-                        "label": clip.label,
-                        "duration_ms": clip.duration_ms,
-                        "timestamps_ms": list(clip.timestamps_ms),
-                        "clip_id": clip.clip_id,
-                    }
-                )
-                if clip.kind == "image":
-                    reply.append(ImageContent(type="image", data=encoded, mimeType=clip.mime))
-                elif clip.kind == "audio":
-                    reply.append(AudioContent(type="audio", data=encoded, mimeType=clip.mime))
+                emit("file", path=rel, data=clip.base64())
+                media_records.append(clip.record(rel))
+                reply.append(mcp_content(clip))
             if png:
+                screen = MediaClip(kind="image", mime="image/png", data=png)
                 image = f"{self.sid}/screen-{self.step}.png"
-                encoded = base64.b64encode(png).decode()
-                emit("file", path=image, data=encoded)
-                reply.append(ImageContent(type="image", data=encoded, mimeType="image/png"))
+                emit("file", path=image, data=screen.base64())
+                reply.append(mcp_content(screen))
             if text:
                 reply.append(TextContent(type="text", text=text))
             after_kwargs = dict(

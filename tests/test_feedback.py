@@ -7,9 +7,9 @@ from pathlib import Path
 from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import patch
 
-from truman import DeviceObservation, analyze_feedback, prepare_scenario, run_study
+from truman import DeviceObservation, analyze_feedback, build_participant_prompt, prepare_scenario, replay_study, run_study
 from truman.cli import checksum, main
-from truman.prepare import challenge, save_profile
+from truman.prepare import challenge, for_participant, save_profile
 from truman.sdk import Device, Executor, IsolationAttestation
 
 MODEL = "Trusts what can be checked twice."
@@ -72,9 +72,29 @@ class Preparation(TestCase):
 
     def test_censor_must_explain_a_need_it_rewrote_and_return_every_need(self):
         planted = {**SHARE, "need": "Wants an export button"}
-        for reply in (censored(SHARE), censored()):
+        edit = dict(original="a", replacement="b", principle="solution", reason="c", effect="d")
+        for reply in (censored(SHARE), {**censored(), "rewrites": [edit]}):
             with self.assertRaises(ValueError):
                 prepare_scenario(config(profile=MODEL, **planted), scripted(reply)[0])
+
+    def test_only_the_reviewed_need_can_reach_a_participant_prompt(self):
+        planted = {**SHARE, "need": "Wants an export button"}
+        edit = dict(original="a", replacement="b", principle="solution", reason="c", effect="d")
+        review = prepare_scenario(
+            config(profile=MODEL, **planted), scripted({**censored(SHARE), "rewrites": [edit]})[0]
+        )
+        with self.assertRaises(ValueError):
+            build_participant_prompt(review, "Use the shell.")
+        prompt = build_participant_prompt(for_participant(review, 0), "Use the shell.")
+        self.assertIn(SHARE["need"], prompt)
+        self.assertNotIn(planted["need"], prompt)
+
+    def test_unusable_feedback_fields_are_refused_before_spending_inference(self):
+        for broken in ({"non_goals": ["payments", "social"]}, {"intent": " "}, {"need_count": -1}):
+            ask, prompts = scripted()
+            with self.subTest(broken), self.assertRaises(ValueError):
+                prepare_scenario({**config(), **broken}, ask)
+            self.assertEqual(prompts, [])
 
     def test_challenge_keeps_the_need_and_does_not_repeat_the_standard_questions(self):
         first = prepare_scenario(config(profile=MODEL, **SHARE), scripted(censored(SHARE, questions=["Anything else?"]))[0])
@@ -83,6 +103,7 @@ class Preparation(TestCase):
         second = challenge(first, "They keep receipts.", ask)
         self.assertEqual(second["needs"], [SHARE])
         self.assertEqual(second["questions"], first["questions"])
+        self.assertNotIn(first["questions"][0], prompts[0])
 
 
 class _Shelf(Device):
@@ -176,6 +197,60 @@ class Study(IsolatedAsyncioTestCase):
             [(sid, n["need"], f"gap {sid}") for sid, n in zip(self.sids, (SHARE, TAX), strict=True)],
         )
 
+    async def test_a_cut_off_session_never_reads_as_a_choice(self):
+        results = json.loads((self.out / "report.json").read_text())
+        results["results"][0].update(interrupted=True, stop_reason="timeout")
+        (self.out / "report.json").write_text(json.dumps(results))
+        mine, other = ([{"session": sid, "step": 1}] for sid in self.sids)
+        result = analyze_feedback(
+            [self.out], scripted(self.reply(self.finding(evidence=mine), self.finding(evidence=other)))[0]
+        )
+        cut, chosen = (f["statement"] for f in result["findings"])
+        self.assertIn("timeout", cut)
+        self.assertNotIn("timeout", chosen)
+
+    async def test_nobody_is_named_in_a_finding_they_do_not_support(self):
+        first, second = self.sids
+        for padding in (
+            {"session": second, "quote": " "},
+            {"session": second, "step": 1, "quote": "I"},
+            {"session": second, "step": 1, "quote": "ridge lis"},
+            {"session": second, "quote": "went back to the fridge list"},
+        ):
+            with self.subTest(padding):
+                padded = self.finding(evidence=[{"session": first, "step": 1}, padding])
+                result = analyze_feedback([self.out], scripted(self.reply(padded))[0])
+                self.assertEqual((result["findings"], len(result["rejected"])), ([], 1))
+
+    async def test_malformed_findings_do_not_cost_the_valid_ones(self):
+        sid = self.sids[0]
+        malformed = ["text", self.finding(evidence=[sid]), self.finding(kind=["beyond"]), self.finding(disproof=[" "])]
+        both = self.finding(evidence=[{"session": sid, "step": 1, "quote": "It shows one total."}])
+        result = analyze_feedback([self.out], scripted(self.reply(*malformed, both))[0])
+        self.assertEqual([r["claim"] for r in result["rejected"]], malformed)
+        ((cited,),) = [f["evidence"] for f in result["findings"]]
+        self.assertEqual((cited["step"], cited["quote"]), (1, "It shows one total."))
+
+    async def test_a_study_that_could_not_be_reported_never_starts(self):
+        for missing in ("need_source", "intent", "needs"):
+            person = _Person()
+            with self.subTest(missing), self.assertRaises(ValueError):
+                await run_study(
+                    {k: v for k, v in self.review.items() if k != missing},
+                    executor=person,
+                    device_factory=lambda *_: _Shelf(),
+                    out_dir=self.out.with_name("unused"),
+                )
+            self.assertEqual(person.prompts, {})
+
+    async def test_replay_records_the_need_of_the_person_it_replays(self):
+        await replay_study(
+            self.out, device_factory=lambda *_: _Shelf(), session_id=self.sids[1], out_dir=self.out.with_name("again")
+        )
+        start = json.loads((self.out.with_name("again") / "events.jsonl").read_text().splitlines()[0])
+        self.assertIn(TAX["need"], start["prompt"])
+        self.assertNotIn(SHARE["need"], start["prompt"])
+
     async def test_unsupported_claims_are_rejected_in_the_open_and_beyond_is_capped(self):
         sid = self.sids[0]
         unsupported = [
@@ -244,7 +319,12 @@ class Host(TestCase):
         run = self.call("run", "check")
         self.assertNotIn("qualification", run)
         self.invoke.reset_mock()
-        for args in (("feedback", run["id"]), ("prepare", "check", "--profile", "clark")):
+        complete = ("--question", QUESTION, "--situation", "Look at the month.")
+        for args in (
+            ("feedback", run["id"]),
+            ("prepare", "check", "--profile", "clark", "--surface", "terminal", *complete),
+            ("prepare", "check", "--profile", "clerk", "--surface", "desktop", "--audio", *complete),
+        ):
             with self.assertRaises(SystemExit):
                 self.call(*args)
         self.invoke.assert_not_called()

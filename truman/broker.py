@@ -42,20 +42,13 @@ def _resolve_connection():
     return endpoint.rstrip("/"), key, model, effort, models_path
 
 
-def _required_modalities(visual=False, modalities=None):
-    req = set(modalities or ())
-    if visual:
-        req.add("image")
-    return req
-
-
-def _validate_model(model, route, effort, visual=False, modalities=None):
+def _validate_model(model, route, effort, modalities):
     levels = model.get("supported_reasoning_levels")
     if levels is not None and effort not in [e["effort"] for e in levels]:
         raise ValueError(f"Unavailable route or effort {route} {effort}")
     supported = model.get("input_modalities")
     if supported is not None:
-        missing = sorted(_required_modalities(visual, modalities) - set(supported))
+        missing = sorted(set(modalities) - set(supported))
         if missing:
             raise ValueError(f"{route} lacks {', '.join(missing)} input")
     if model.get("supports_tools") is False:
@@ -83,8 +76,7 @@ def select_candidates(
     models,
     benchmarks,
     *,
-    visual=False,
-    modalities=None,
+    modalities=(),
     effort="medium",
     min_score=30,
     aa_version=None,
@@ -108,7 +100,7 @@ def select_candidates(
             continue
         model = by_slug[slug]
         try:
-            _validate_model(model, slug, effort, visual, modalities)
+            _validate_model(model, slug, effort, modalities)
         except ValueError:
             continue
         eligible.append(
@@ -136,7 +128,7 @@ def select_candidates(
     return {"aa_version": aa_version, "eligible": eligible, "frontier": frontier}
 
 
-def provider(visual=False, *, modalities=None, model_override=None):
+def provider(*, modalities=(), model_override=None):
     endpoint, key, route, effort, models_path = _resolve_connection()
     route = model_override or route
     if not route:
@@ -151,7 +143,7 @@ def provider(visual=False, *, modalities=None, model_override=None):
     if models and not model:
         raise ValueError(f"Unavailable model or route: {route}")
     if model:
-        _validate_model(model, route, effort, visual, modalities)
+        _validate_model(model, route, effort, modalities)
     return endpoint, key, route, effort
 
 
