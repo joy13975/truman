@@ -405,7 +405,7 @@ def extract_frames(
     last = max((ms for ms in map(math.ceil, starts) if end_ms is None or ms < end_ms), default=-1)
     if last > (frames[-1].timestamp_ms if frames else first_ms - 1):
         frames.append(extract_frame_at(video_path, last))
-    elif not frames and starts[0] <= first_ms < end:
+    elif not frames and starts[0] <= first_ms < min(end, end if end_ms is None else end_ms):
         frames.append(replace(extract_frame_at(video_path, first_ms), timestamp_ms=first_ms))
     return frames
 
