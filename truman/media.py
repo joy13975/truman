@@ -374,19 +374,27 @@ def extract_frames(
     end_ms: int | None = None,
     max_width: int = 960,
 ) -> list[FrameSample]:
-    """Return the screen at each tick of the recording's clock inside a range, stamped with that tick."""
+    """Return the screen at each tick of the recording's clock inside a range, stamped with that tick.
+
+    A last screen that appears after the final tick is returned too, stamped with the moment it appears.
+    """
     if fps <= 0:
         raise ValueError("fps must be > 0")
     cut = f"start={_seconds(start_ms or 0)}" + (f":end={_seconds(end_ms)}" if end_ms is not None else "")
     # Rounding up holds each frame until the next one starts, so no tick shows a frame from after it.
-    vf = f"fps={fps}:round=up,trim={cut},scale='min({max_width},iw)':-2"
+    vf = f"fps={fps}:round=up,settb=1/1000,trim={cut},scale='min({max_width},iw)':-2"
     with tempfile.TemporaryDirectory() as tmp:
         named_by_ms = ["-fps_mode", "passthrough", "-enc_time_base", "1:1000", "-frame_pts", "1", f"{tmp}/%d.png"]
         res = _ffmpeg(video_path, "-vf", vf, *named_by_ms)
         if res.returncode != 0:
             raise MediaError(f"ffmpeg frame extraction failed: {res.stderr.decode(errors='replace').strip()}")
         ticks = sorted((int(p.stem), p) for p in Path(tmp).iterdir())
-        return [FrameSample(timestamp_ms=ms, image=p.read_bytes()) for ms, p in ticks]
+        frames = [FrameSample(timestamp_ms=ms, image=p.read_bytes()) for ms, p in ticks]
+    starts, _ = _decode(video_path, "-an")
+    last = math.ceil(max((start for start in starts if end_ms is None or start < end_ms), default=-1))
+    if last > (frames[-1].timestamp_ms if frames else (start_ms or 0) - 1):
+        frames.append(extract_frame_at(video_path, last))
+    return frames
 
 
 def extract_frame_at(video_path: Path, at_ms: int) -> FrameSample:

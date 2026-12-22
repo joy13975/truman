@@ -167,11 +167,33 @@ class MediaSamplingTest(unittest.TestCase):
                 (stamp,) = meta["timestamps_ms"]
                 self.assertLessEqual(stamp, at)
                 self.assertEqual((blue(clip.data), stamp >= 5000), (at >= 5000, at >= 5000), at)
+            self.assertEqual(
+                [f.timestamp_ms for f in extract_frames(mp4, start_ms=1040, end_ms=1440)], [1100, 1200, 1300, 1400]
+            )
             ticks = extract_frames(mp4, start_ms=1050, end_ms=9000)
             self.assertEqual({blue(f.image) for f in ticks}, {False, True})
             for f in ticks:
                 self.assertGreaterEqual(f.timestamp_ms, 1050)
                 self.assertEqual(blue(f.image), f.timestamp_ms >= 5000, f.timestamp_ms)
+
+    def test_the_last_screen_of_a_recording_is_kept_however_late_it_appears(self):
+        if not shutil.which("ffmpeg"):
+            self.skipTest("ffmpeg not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            for first_blue in range(50, 60):
+                mp4 = Path(tmp) / f"{first_blue}.mp4"
+                source = (
+                    f"color=red:s=64x64:r=30:d=2[r];color=blue:s=64x64:r=30:d=2[b];"
+                    f"[r][b]overlay=enable='gte(n,{first_blue})',select='eq(n,0)+eq(n,{first_blue})'"
+                )
+                make = ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", source, "-fps_mode", "vfr"]
+                subprocess.run([*make, "-pix_fmt", "yuv420p", str(mp4)], check=True)
+                frames = extract_frames(mp4)
+                with Image.open(BytesIO(frames[-1].image)) as im:
+                    red, _, blue = im.convert("RGB").getpixel((0, 0))
+                self.assertGreater(blue, red, first_blue)
+                self.assertGreaterEqual(frames[-1].timestamp_ms, 1000 * first_blue / 30)
+                self.assertEqual(frames, sorted(frames, key=lambda f: f.timestamp_ms))
 
     def test_a_recording_without_a_stated_duration_is_measured(self):
         if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):

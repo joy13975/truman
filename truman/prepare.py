@@ -154,8 +154,9 @@ def _draft_needs(config, profile, ask):
 Write what they already want from their life around it, and what they do about that today without
 it. Name the moment in an ordinary week, the reason it matters to them and the constraint that
 makes it hard, all following from the model. A wish that anyone could have ("something engaging")
-says nothing. When already_used is not empty, find another motive, moment or constraint in the
-same person, never another personality. Never mention the product, a feature, an interface or a
+says nothing. When already_used is not empty, leave those activities behind: choose
+another part of the same person's week, with a different motive and a different constraint, never
+another personality. Never mention the product, a feature, an interface or a
 wish for either. Return {"need":"...","alternative":"..."}.""",
                     {
                         "model_profile": profile,
