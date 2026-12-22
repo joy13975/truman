@@ -248,6 +248,11 @@ def build_report_digest(runs_dir: Path, run_id: str | None = None) -> dict:
                 cand = (folder / e["image"]).resolve()
                 if cand.is_relative_to(folder_resolved) and cand.is_file():
                     screens.append(str(cand))
+        completed_steps = {
+            e.get("step")
+            for e in trace
+            if e.get("op") == "after"
+        }
         actions = [
             {
                 "step": e.get("step"),
@@ -256,7 +261,7 @@ def build_report_digest(runs_dir: Path, run_id: str | None = None) -> dict:
                 "state_delta": e.get("state_delta"),
             }
             for e in trace
-            if e.get("op") == "before"
+            if e.get("op") == "before" and e.get("step") in completed_steps
         ]
         sessions.append(
             {

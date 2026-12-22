@@ -153,8 +153,9 @@ class MotorModel:
             for req in ("x", "y", "to_x", "to_y"):
                 if req not in action:
                     raise ValueError(f"drag requires {req}")
-            if "points" in action and action["points"] is not None:
-                validate_points(action["points"], field="drag.points")
+            custom_points = action.get("points")
+            if custom_points is not None:
+                validate_points(custom_points, field="drag.points")
             start = self.aim(action["x"], action["y"])
             end = self.aim(action["to_x"], action["to_y"])
             hold_ms = bounded_int(action.get("hold_ms", 0), "hold_ms", *DRAG_HOLD_MS_RANGE)
@@ -167,7 +168,9 @@ class MotorModel:
                 actual_hold = self.jitter_ms(hold_ms, low=HOLD_MS_RANGE[0], high=HOLD_MS_RANGE[1])
                 delivered["hold_ms"] = actual_hold
                 return delivered, actual_hold + actual_dur, 0
-            delivered["points"] = self.arc_points(start, end)
+            delivered["points"] = (
+                self.path_points(custom_points) if custom_points is not None else self.arc_points(start, end)
+            )
             return delivered, actual_dur, 0
         if kind == "scroll":
             if "x" in action or "y" in action:

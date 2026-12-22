@@ -563,4 +563,60 @@ class SDKTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(cli_results, sdk_results)
 
+    async def test_rejected_malformed_actions_never_emit_before_or_satisfy_unaided_discovery(self):
+        # Invariant: a malformed action rejected by _perturb or device validation must not
+        # increment step, mutate last_state/state_history, emit op="before", or allow
+        # build_report_digest to set allows_unaided_discovery=True when zero actions executed.
+        class MalformedOnlyExecutor(Executor):
+            isolation = IsolationAttestation(fresh_session=True, scoped_tools=True)
+
+            async def run_turn(self, *, session_id, system, prompt, device, history, budget):
+                with self.assertRaises_cm(ValueError):
+                    await device.use(
+                        {"kind": "tap", "x": None, "y": 200},
+                        "Tap invalid point",
+                        {"noticed": "btn", "belief": "ready", "mood": "calm", "goal": "tap"},
+                    )
+                return "Done"
+
+            def __init__(self, assert_raises_cm):
+                self.assertRaises_cm = assert_raises_cm
+
+        review = {
+            "surface": "custom",
+            "participant": "human",
+            "model_profile": "Test user.",
+            "brief": "Tap the button.",
+        }
+        created = []
+
+        def factory(_slot, _seed):
+            dev = _RecordingDevice(brokered_scope=True)
+            created.append(dev)
+            return dev
+
+        with tempfile.TemporaryDirectory() as tmp:
+            runs = Path(tmp)
+            await run_study(
+                review,
+                executor=MalformedOnlyExecutor(self.assertRaises),
+                device_factory=factory,
+                out_dir=runs / "malformed",
+                seeds=[11],
+            )
+            self.assertEqual(created[0].commands, [])
+            events = [
+                json.loads(line)
+                for line in (runs / "malformed" / "events.jsonl").read_text().splitlines()
+                if line.strip()
+            ]
+            self.assertEqual([e for e in events if e.get("op") == "before"], [])
+            self.assertEqual([e for e in events if e.get("op") == "after"], [])
+            digest = build_report_digest(runs, "malformed")
+            self.assertEqual(digest["sessions"][0]["action_count"], 0)
+            self.assertFalse(digest["provenance"]["allows_unaided_discovery"])
+            self.assertIn("NO_ACTIONS", digest["provenance"]["citation"])
+            self.assertIsNone(digest["sessions"][0]["final_state"])
+
+
 

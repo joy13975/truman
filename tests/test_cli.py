@@ -310,4 +310,18 @@ class Host(TestCase):
         self.assertIn("NO_ACTIONS", digest["provenance"]["citation"])
         self.assertEqual(digest["sessions"][0]["screenshots"], [])
 
+    def test_report_orphan_before_without_after_cannot_satisfy_unaided_discovery(self):
+        self.invoke.return_value = [
+            dict(id="s_orphan", stop_reason="voluntary", interrupted=False, snapshots=[], answers=["done"], interview="")
+        ]
+        ran = json.loads(self.call("run", "spring"))
+        run_dir = Path(".truman/runs") / ran["id"]
+        (run_dir / "events.jsonl").write_text(
+            json.dumps(dict(op="before", session="s_orphan", step=1, action={"kind": "tap"}, intent="Tap")) + "\n"
+        )
+        digest = json.loads(self.call("report", ran["id"]))
+        self.assertFalse(digest["provenance"]["allows_unaided_discovery"])
+        self.assertIn("NO_ACTIONS", digest["provenance"]["citation"])
+
+
 

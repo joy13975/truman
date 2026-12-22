@@ -265,9 +265,9 @@ class IOSDevice:
 
     async def act(self, action: dict) -> tuple[str, bytes]:
         start = time.monotonic()
-        self.step += 1
         think_ms = bounded_int(action.get("think_ms", 0), "think_ms", *WAIT_MS_RANGE)
         delivered, gesture_ms, wait_ms = self._build_command(action)
+        self.step += 1
         reply = await self.call("act", slot=self.slot, step=self.step, command=delivered)
         if "width" in reply and "height" in reply:
             self.width = int(reply["width"])

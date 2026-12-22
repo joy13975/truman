@@ -13,6 +13,7 @@ import threading
 import time
 import uuid
 from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
 
 from .ios_device import _BUTTONS, _COORD_GESTURES, _EDGE_PRESETS, _check_single_line_text
@@ -282,12 +283,63 @@ class _AxeSession:
         _terminate_hid_brokers(self.udid)
 
 
-def _fmt_num(value, field: str) -> str:
+def _fmt_num(value, field: str, *, non_negative: bool = False) -> str:
     num = finite_float(value, field)
+    if non_negative and num < 0:
+        raise ValueError(f"{field} must be non-negative")
     return str(int(num)) if isinstance(value, int) and not isinstance(value, bool) else str(num)
 
 
-def format_axe_command(cmd: dict) -> str | None:
+def _fmt_ms_as_s(value, field: str) -> str:
+    ms = finite_float(value, field)
+    if ms < 0:
+        raise ValueError(f"{field} must be non-negative")
+    return str(round(ms / 1000, 3))
+
+
+@dataclass(frozen=True)
+class _AxeCommand:
+    """Structured AXe invocation separating options from positional args."""
+
+    subcommand: str
+    options: tuple[str, ...] = ()
+    positionals: tuple[str, ...] = ()
+    use_end_of_options: bool = False
+
+    def to_argv(self, *, udid: str | None = None) -> list[str]:
+        tokens = [self.subcommand, *self.options]
+        if udid is not None:
+            tokens.append(f"--udid={udid}")
+        if self.positionals:
+            if self.use_end_of_options:
+                tokens.append("--")
+            tokens.extend(self.positionals)
+        return tokens
+
+    def to_serve_line(self) -> str:
+        line = " ".join(shlex.quote(tok) for tok in self.to_argv())
+        return _check_single_line_text(line, "axe command")
+
+
+_GESTURE_OPTIONS: tuple[tuple[str, str, bool], ...] = (
+    ("x", "-x", True),
+    ("y", "-y", True),
+    ("x2", "--x2", True),
+    ("y2", "--y2", True),
+    ("end_x", "--end-x", True),
+    ("end_y", "--end-y", True),
+    ("end_x2", "--end-x2", True),
+    ("end_y2", "--end-y2", True),
+    ("radius", "--radius", True),
+    ("scale", "--scale", True),
+    ("degrees", "--degrees", False),
+    ("hold", "--hold", True),
+    ("duration", "--duration", True),
+    ("distance", "--distance", True),
+)
+
+
+def _build_axe_command(cmd: dict) -> _AxeCommand | None:
     if not isinstance(cmd, dict) or "op" not in cmd:
         raise ValueError("AXe command dict requires op")
     op = cmd["op"]
@@ -296,60 +348,73 @@ def format_axe_command(cmd: dict) -> str | None:
     if op == "touch_hold":
         x = round(finite_float(cmd.get("x"), "x"))
         y = round(finite_float(cmd.get("y"), "y"))
-        delay = round(finite_float(cmd.get("delay_ms"), "delay_ms") / 1000, 3)
-        line = f"touch -x {x} -y {y} --down --up --delay {delay}"
-    elif op == "drag_hold":
+        if x < 0 or y < 0:
+            raise ValueError("touch coordinates must be non-negative")
+        delay = _fmt_ms_as_s(cmd.get("delay_ms"), "delay_ms")
+        return _AxeCommand("touch", ("-x", str(x), "-y", str(y), "--down", "--up", f"--delay={delay}"))
+    if op == "drag_hold":
         sx = round(finite_float(cmd.get("start_x"), "start_x"))
         sy = round(finite_float(cmd.get("start_y"), "start_y"))
         ex = round(finite_float(cmd.get("end_x"), "end_x"))
         ey = round(finite_float(cmd.get("end_y"), "end_y"))
-        hold = round(finite_float(cmd.get("hold_ms"), "hold_ms") / 1000, 3)
-        dur = round(finite_float(cmd.get("duration_ms"), "duration_ms") / 1000, 3)
-        line = f"drag --start-x {sx} --start-y {sy} --end-x {ex} --end-y {ey} --hold {hold} --duration {dur} --steps 40"
-    elif op == "draw":
-        dur = round(finite_float(cmd.get("duration_ms"), "duration_ms") / 1000, 3)
+        if min(sx, sy, ex, ey) < 0:
+            raise ValueError("drag coordinates must be non-negative")
+        hold = _fmt_ms_as_s(cmd.get("hold_ms"), "hold_ms")
+        dur = _fmt_ms_as_s(cmd.get("duration_ms"), "duration_ms")
+        return _AxeCommand(
+            "drag",
+            (
+                f"--start-x={sx}",
+                f"--start-y={sy}",
+                f"--end-x={ex}",
+                f"--end-y={ey}",
+                f"--hold={hold}",
+                f"--duration={dur}",
+                "--steps=40",
+            ),
+        )
+    if op == "draw":
+        dur = _fmt_ms_as_s(cmd.get("duration_ms"), "duration_ms")
         parsed = validate_points(cmd.get("points"), field="draw.points")
-        pts = " ".join(f"{round(x)},{round(y)}" for x, y in parsed)
-        line = f"draw {pts} --duration {dur}"
-    elif op == "swipe":
+        pts = []
+        for x, y in parsed:
+            rx, ry = round(x), round(y)
+            if rx < 0 or ry < 0:
+                raise ValueError("draw coordinates must be non-negative")
+            pts.append(f"{rx},{ry}")
+        return _AxeCommand("draw", (f"--duration={dur}",), tuple(pts), use_end_of_options=True)
+    if op == "swipe":
         sx = round(finite_float(cmd.get("start_x"), "start_x"))
         sy = round(finite_float(cmd.get("start_y"), "start_y"))
         ex = round(finite_float(cmd.get("end_x"), "end_x"))
         ey = round(finite_float(cmd.get("end_y"), "end_y"))
-        dur = round(finite_float(cmd.get("duration_ms"), "duration_ms") / 1000, 3)
-        line = f"swipe --start-x {sx} --start-y {sy} --end-x {ex} --end-y {ey} --duration {dur}"
-    elif op == "gesture":
+        if min(sx, sy, ex, ey) < 0:
+            raise ValueError("swipe coordinates must be non-negative")
+        dur = _fmt_ms_as_s(cmd.get("duration_ms"), "duration_ms")
+        return _AxeCommand(
+            "swipe",
+            (f"--start-x={sx}", f"--start-y={sy}", f"--end-x={ex}", f"--end-y={ey}", f"--duration={dur}"),
+        )
+    if op == "gesture":
         name = cmd.get("name")
         if not isinstance(name, str) or (name not in _EDGE_PRESETS and name not in _COORD_GESTURES):
             raise ValueError(f"Unsupported iOS gesture: {name}")
-        parts = ["gesture", name]
-        flag_map = {
-            "x": "-x",
-            "y": "-y",
-            "x2": "--x2",
-            "y2": "--y2",
-            "end_x": "--end-x",
-            "end_y": "--end-y",
-            "end_x2": "--end-x2",
-            "end_y2": "--end-y2",
-            "radius": "--radius",
-            "scale": "--scale",
-            "degrees": "--degrees",
-            "hold": "--hold",
-            "duration": "--duration",
-            "distance": "--distance",
-        }
-        for key, flag in flag_map.items():
+        options: list[str] = []
+        for key, flag, non_negative in _GESTURE_OPTIONS:
             if key in cmd:
-                parts.extend([flag, _fmt_num(cmd[key], f"gesture.{key}")])
-        line = " ".join(parts)
-    elif op == "type":
+                val = _fmt_num(cmd[key], f"gesture.{key}", non_negative=non_negative)
+                if flag.startswith("--"):
+                    options.append(f"{flag}={val}")
+                else:
+                    options.extend([flag, val])
+        return _AxeCommand("gesture", tuple(options), (name,), use_end_of_options=True)
+    if op == "type":
         raw_text = cmd.get("text")
         if not isinstance(raw_text, str):
             raise ValueError("type.text must be a string")
         _check_single_line_text(raw_text, "type.text")
-        line = f"type {shlex.quote(raw_text)}"
-    elif op == "key":
+        return _AxeCommand("type", (), (raw_text,), use_end_of_options=True)
+    if op == "key":
         raw_key = cmd.get("key")
         if isinstance(raw_key, bool) or not (
             isinstance(raw_key, int) or (isinstance(raw_key, str) and raw_key.isdigit())
@@ -358,17 +423,20 @@ def format_axe_command(cmd: dict) -> str | None:
         code = int(raw_key)
         if not 0 <= code <= 255:
             raise ValueError("key must be 0–255")
-        line = f"key {code}"
-    elif op == "button":
+        return _AxeCommand("key", (), (str(code),), use_end_of_options=True)
+    if op == "button":
         btn = cmd.get("name")
         if not isinstance(btn, str) or btn not in _BUTTONS:
             raise ValueError(f"Unsupported iOS button: {btn}")
-        line = f"button {btn}"
-    elif op == "a11y":
-        line = "describe-ui --minimal-keys"
-    else:
-        raise ValueError(f"Unsupported iOS broker op: {op}")
-    return _check_single_line_text(line, "axe command")
+        return _AxeCommand("button", (), (btn,), use_end_of_options=True)
+    if op == "a11y":
+        return _AxeCommand("describe-ui", ("--minimal-keys",))
+    raise ValueError(f"Unsupported iOS broker op: {op}")
+
+
+def format_axe_command(cmd: dict) -> str | None:
+    built = _build_axe_command(cmd)
+    return built.to_serve_line() if built is not None else None
 
 
 def _panel_points(displays_result: dict) -> tuple[int, int, float]:
@@ -565,13 +633,13 @@ class _IOSBroker:
             time.sleep(command["ms"] / 1000)
             a11y = None
         else:
-            axe_cmd = format_axe_command(command)
+            axe_cmd = _build_axe_command(command)
             a11y = None
-            if axe_cmd:
+            if axe_cmd is not None:
                 if state.get("axe"):
-                    res = state["axe"].run(axe_cmd)
+                    res = state["axe"].run(axe_cmd.to_serve_line())
                 else:
-                    raw = _run(["axe", "--output", "json", *shlex.split(axe_cmd), "--udid", state["udid"]], timeout=30)
+                    raw = _run(["axe", "--output", "json", *axe_cmd.to_argv(udid=state["udid"])], timeout=30)
                     res = (json.loads(raw.stdout).get("data") or {}).get("result")
                 if command["op"] == "a11y":
                     a11y = json.dumps(res, ensure_ascii=False)[:16000]

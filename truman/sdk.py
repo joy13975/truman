@@ -244,13 +244,13 @@ class IOSDeviceAdapter(Device):
     async def act(self, command: dict[str, Any]) -> DeviceObservation:
         if self._broker is None:
             raise RuntimeError("IOSDeviceAdapter is not open")
-        self._step += 1
         delivered, _, _ = action_to_broker_command(
             command,
             accessibility=self._accessibility,
             width=self._width,
             height=self._height,
         )
+        self._step += 1
         reply = await asyncio.to_thread(
             self._broker.handle,
             {"sub": "act", "slot": self._slot, "step": self._step, "command": delivered},
@@ -349,6 +349,7 @@ class DeviceSession:
                 return DeviceObservation(text="Device closed. Finish now.")
             check_action(action, state, intent, self.human)
             think_ms = bounded_int(action.get("think_ms", 0), "think_ms", *WAIT_MS_RANGE)
+            delivered, gesture_ms, wait_ms = self._perturb(action)
             self.step += 1
             info = dict(session=self.sid, step=self.step)
             t = time.monotonic()
@@ -368,7 +369,6 @@ class DeviceSession:
                     time=t,
                 )
             )
-            delivered, gesture_ms, wait_ms = self._perturb(action)
             obs = await self.device.act(delivered)
             if obs.width and obs.height:
                 if self.motor is None:

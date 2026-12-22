@@ -1,9 +1,11 @@
 import base64
 import json
 import os
+import shlex
 import signal
 import subprocess
 import tempfile
+import threading
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
@@ -71,21 +73,21 @@ class IOSUnitTest(unittest.IsolatedAsyncioTestCase):
     def test_axe_command_formatting_and_panel_scaling(self):
         self.assertEqual(
             format_axe_command({"op": "touch_hold", "x": 120, "y": 340, "delay_ms": 600}),
-            "touch -x 120 -y 340 --down --up --delay 0.6",
+            "touch -x 120 -y 340 --down --up --delay=0.6",
         )
         self.assertEqual(
             format_axe_command(
                 {"op": "drag_hold", "start_x": 10, "start_y": 20, "end_x": 30, "end_y": 40, "hold_ms": 500, "duration_ms": 400}
             ),
-            "drag --start-x 10 --start-y 20 --end-x 30 --end-y 40 --hold 0.5 --duration 0.4 --steps 40",
+            "drag --start-x=10 --start-y=20 --end-x=30 --end-y=40 --hold=0.5 --duration=0.4 --steps=40",
         )
         self.assertEqual(
             format_axe_command({"op": "draw", "points": [[1, 2], [3, 4]], "duration_ms": 250}),
-            "draw 1,2 3,4 --duration 0.25",
+            "draw --duration=0.25 -- 1,2 3,4",
         )
         self.assertEqual(
             format_axe_command({"op": "gesture", "name": "pinch", "x": 200, "y": 400, "scale": 2}),
-            "gesture pinch -x 200 -y 400 --scale 2",
+            "gesture -x 200 -y 400 --scale=2 -- pinch",
         )
         w, h, s = _panel_points({"activePanel": {"boundsWidth": 1206, "boundsHeight": 2622, "pointScale": 3}})
         self.assertEqual((w, h, s), (402, 874, 3.0))
@@ -374,4 +376,103 @@ class IOSUnitTest(unittest.IsolatedAsyncioTestCase):
         ):
             _terminate_hid_brokers("TARGET-1")
         self.assertEqual(killed, [(101, signal.SIGTERM), (103, signal.SIGTERM)])
+
+    def test_type_dash_prefixed_text_cannot_inject_flags_into_serve_or_device_cli(self):
+        # Invariant: dash-prefixed text (e.g. --file=..., -h, --stdin) is passed after `--`,
+        # and on physical-device CLI invocations `--udid` precedes `--` so axe parses it as an option.
+        line = format_axe_command({"op": "type", "text": "--file=/etc/hosts"})
+        tokens = shlex.split(line)
+        self.assertEqual(tokens[0], "type")
+        self.assertIn("--", tokens)
+        sep = tokens.index("--")
+        self.assertEqual(tokens[sep + 1 :], ["--file=/etc/hosts"])
+
+        broker = _IOSBroker.__new__(_IOSBroker)
+        broker.target = "device"
+        broker.out = Path(tempfile.gettempdir())
+        broker.lock = threading.Lock()
+        broker.slots = {0: {"slot": 0, "udid": "DEV-UDID-1", "axe": None, "width": 390, "height": 844, "pid": None}}
+        seen_cmds = []
+
+        def fake_run(cmd, **_kw):
+            seen_cmds.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"data": {"result": {}}}), "")
+
+        with (
+            patch("truman.ios_broker._run", side_effect=fake_run),
+            patch.object(broker, "_screenshot_1x", return_value=b"\x89PNG"),
+            patch("truman.ios_broker.time.sleep"),
+        ):
+            broker._act(0, 1, {"op": "type", "text": "--file=/etc/hosts"})
+
+        self.assertEqual(len(seen_cmds), 1)
+        argv = seen_cmds[0]
+        self.assertIn("--", argv)
+        sep = argv.index("--")
+        self.assertEqual(argv[sep + 1 :], ["--file=/etc/hosts"])
+        udid_tokens = [t for t in argv[:sep] if t == "--udid" or t.startswith("--udid=")]
+        self.assertTrue(udid_tokens, f"expected --udid before `--` in {argv!r}")
+        if "--udid" in argv[:sep]:
+            idx = argv[:sep].index("--udid")
+            self.assertEqual(argv[idx + 1], "DEV-UDID-1")
+        else:
+            self.assertIn("--udid=DEV-UDID-1", argv[:sep])
+
+    def test_negative_gesture_values_use_equals_form_and_negative_durations_rejected(self):
+        # Invariant: negative numeric values for long flags (e.g. rotate --degrees=-90) use --flag=value
+        # so Swift ArgumentParser never misreads the negative number as an unknown flag, and negative
+        # durations/delays/radii/scales/distances are rejected at format_axe_command.
+        line = format_axe_command(
+            {"op": "gesture", "name": "rotate", "x": 200, "y": 400, "radius": 80, "degrees": -90}
+        )
+        tokens = shlex.split(line)
+        self.assertIn("--degrees=-90", tokens)
+        self.assertNotIn("-90", tokens)
+
+        for bad in (
+            {"op": "touch_hold", "x": 100, "y": 200, "delay_ms": -50},
+            {"op": "drag_hold", "start_x": 10, "start_y": 20, "end_x": 30, "end_y": 40, "hold_ms": -10, "duration_ms": 400},
+            {"op": "drag_hold", "start_x": 10, "start_y": 20, "end_x": 30, "end_y": 40, "hold_ms": 100, "duration_ms": -400},
+            {"op": "draw", "points": [[1, 2], [3, 4]], "duration_ms": -100},
+            {"op": "swipe", "start_x": 10, "start_y": 20, "end_x": 30, "end_y": 40, "duration_ms": -100},
+            {"op": "gesture", "name": "rotate", "x": 200, "y": 400, "radius": -80, "degrees": -90},
+            {"op": "gesture", "name": "pinch", "x": 200, "y": 400, "scale": -2},
+            {"op": "gesture", "name": "two-finger-hold", "x": 100, "y": 200, "x2": 150, "y2": 200, "hold": -0.5},
+            {"op": "gesture", "name": "scroll-down", "distance": -0.5},
+            {"op": "gesture", "name": "pinch", "x": 200, "y": 400, "scale": 2, "duration": -1.0},
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    format_axe_command(bad)
+
+    def test_motor_perturb_preserves_custom_drag_points_when_hold_ms_is_zero(self):
+        from truman.motor import MotorModel
+
+        waypoints = [[10, 20], [15, 25], [30, 40]]
+        delivered, _, _ = MotorModel(42, 402, 874).perturb(
+            {"kind": "drag", "x": 10, "y": 20, "to_x": 30, "to_y": 40, "points": waypoints}
+        )
+        self.assertEqual(len(delivered["points"]), len(waypoints))
+        self.assertNotEqual(delivered["points"], waypoints)
+
+    async def test_ios_device_act_does_not_increment_step_on_invalid_action(self):
+        calls = []
+
+        async def fake_call(sub, **data):
+            calls.append((sub, data))
+            if sub == "open":
+                return {"width": 402, "height": 874, "scale": 3, "target": "simulator", "udid": "U1"}
+            if sub == "act":
+                return {"image": base64.b64encode(b"\x89PNG").decode(), "width": 402, "height": 874, "crashed": False}
+            return {"closed": True}
+
+        async with IOSDevice(0, Path("/tmp"), {"seed": 7}, fake_call) as dev:
+            with self.assertRaises(ValueError):
+                await dev.act({"kind": "tap", "x": None, "y": 200})
+            self.assertEqual(dev.step, 0)
+            await dev.act({"kind": "tap", "x": 100, "y": 200})
+            self.assertEqual(dev.step, 1)
+            act_calls = [data for sub, data in calls if sub == "act"]
+            self.assertEqual([c["step"] for c in act_calls], [1])
+
 
