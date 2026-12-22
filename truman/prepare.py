@@ -154,11 +154,12 @@ def _draft_needs(config, profile, ask):
                 _request(
                     ask,
                     """The person modeled below will meet a product in the situation given.
-Write what they already want from the part of their life it touches, and what they do about it
-today without it. Make it concrete enough to recognize in an ordinary week, and follow from the
-model. When already_used is not empty, find another motive, moment or constraint in the same
-person, never another personality. Never mention the product, a feature, an interface or a wish
-for either. Return {"need":"...","alternative":"..."}.""",
+Write what they already want from their life around it, and what they do about that today without
+it. Name the moment in an ordinary week, the reason it matters to them and the constraint that
+makes it hard, all following from the model. A wish that anyone could have ("something engaging")
+says nothing. When already_used is not empty, find another motive, moment or constraint in the
+same person, never another personality. Never mention the product, a feature, an interface or a
+wish for either. Return {"need":"...","alternative":"..."}.""",
                     {
                         "model_profile": profile,
                         "audience": config.get("audience"),
@@ -271,7 +272,9 @@ def _previous(review):
 CENSOR_NEEDS = """
 The participant also hears each entry in needs. A need says what this person wants from life and an
 alternative says what they do today. Remove any product feature, design, interface or suspected answer
-from both, using question, intent and non_goals to recognize one, and keep the motive underneath.
+from both, using question, intent and non_goals to recognize one. Keep everything about the person's
+life: the moment, the motive and the constraint. What they enjoy or avoid in general is no hint, even
+when the product might offer it, and a need trimmed until it fits anyone tells the study nothing.
 Return the complete "needs" list in the same order, and explain each edit in rewrites.
 """
 

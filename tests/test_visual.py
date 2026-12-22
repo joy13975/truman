@@ -318,6 +318,30 @@ class ScreenTest(unittest.IsolatedAsyncioTestCase):
             _, scrubbed = await d.act(dict(kind="scrub", clip_id="clip-1", at_ms=1000))
             self.assertEqual(color(scrubbed), (220, 38, 38))
 
+    async def test_watch_of_a_live_page_reports_when_frames_were_really_taken(self):
+        import time
+
+        async def fetch(*_):
+            return 200, {"content-type": "text/html"}, b"<body>live</body>"
+
+        async with self.pool.open(
+            0, self.root, dict(surface="browser", url="https://subject.invalid/", _fetch=fetch)
+        ) as d:
+            fast = d.page.screenshot
+
+            async def slow(**kwargs):
+                await asyncio.sleep(0.4)
+                return await fast(**kwargs)
+
+            d.page.screenshot = slow
+            started = time.monotonic()
+            await d.act(dict(kind="watch", ms=1000, fps=8, strategy="even"))
+            real_ms = 1000 * (time.monotonic() - started)
+        sampling = d.last_event["sampling"]
+        self.assertGreater(sampling["duration_ms"], real_ms - 1000)
+        self.assertLess(sampling["duration_ms"], real_ms)
+        self.assertLessEqual(sampling["total_frames"], 1 + real_ms / 400)
+
     async def test_browser_audio_watch_captures_isolated_waveform_when_pulse_available(self):
         import shutil
         import struct

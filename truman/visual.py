@@ -17,6 +17,9 @@ from playwright.async_api import async_playwright
 from .media import FrameSample, MediaClip, render_storyboard, sample_frames, scrub_clip
 
 # Headless Chromium shares its platform clipboard across BrowserContexts.
+# A page drawing WebGL in software can take over 8 s to paint one frame.
+SCREENSHOT_MS = 30000
+
 _CLIPBOARD = """
 (() => {
   const copy = window.trumanCopy;
@@ -491,7 +494,7 @@ class Device:
                 return image
             finally:
                 await _stop(capture)
-        return await self.page.screenshot(timeout=4000)
+        return await self.page.screenshot(timeout=SCREENSHOT_MS)
 
     async def _record_audio_start(self, out_path: Path):
         if not self.audio_sink:
@@ -553,13 +556,17 @@ class Device:
         audio_tmp = Path(tempfile.mkdtemp(prefix="truman-aud-")) / "watch.wav" if self.audio_sink else None
         audio_proc = await self._record_audio_start(audio_tmp) if audio_tmp else None
         frames: list[FrameSample] = []
+        modeled = self.frozen and not self.env
         elapsed_ms = 0
+        started = time.monotonic()
         try:
             frames.append(FrameSample(timestamp_ms=0, image=await self._screenshot()))
             while elapsed_ms < duration_ms:
-                dt = min(step_ms, duration_ms - elapsed_ms)
-                await self.delay(dt, "intentional_wait_ms")
-                elapsed_ms += dt
+                if not modeled:
+                    elapsed_ms = round(1000 * (time.monotonic() - started))
+                due = min((elapsed_ms // step_ms + 1) * step_ms, max(duration_ms, elapsed_ms))
+                await self.delay(due - elapsed_ms, "intentional_wait_ms")
+                elapsed_ms = due if modeled else round(1000 * (time.monotonic() - started))
                 frames.append(FrameSample(timestamp_ms=elapsed_ms, image=await self._screenshot()))
         finally:
             audio_clip = (
@@ -747,27 +754,13 @@ class Device:
             else:
                 raise ValueError("Unsupported browser action")
         await self.delay(160, "app_response_ms")
+        image = await self._screenshot()
         if self.env:
-            capture = await asyncio.create_subprocess_exec(
-                sys.executable,
-                "-I",
-                "-c",
-                "from PIL import ImageGrab; import sys; ImageGrab.grab().save(sys.stdout.buffer, 'PNG')",
-                env=self.env,
-                stdout=asyncio.subprocess.PIPE,
-            )
-            try:
-                image, _ = await asyncio.wait_for(capture.communicate(), 4)
-                if capture.returncode:
-                    raise RuntimeError("Screenshot failed")
-            finally:
-                await _stop(capture)
             self.last_event["emulation_limit"] = (
                 "Linux Xvfb desktop cannot establish native iOS or macOS behavior"
             )
             info = "Desktop 960x640"
         else:
-            image = await self.page.screenshot(timeout=4000)
             info = f"Browser {self.page.viewport_size} tabs={len(self.context.pages)}"
             if a11y_text is not None:
                 info += "\n" + a11y_text
