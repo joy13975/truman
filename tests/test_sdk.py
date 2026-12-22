@@ -386,10 +386,13 @@ class SDKTest(unittest.IsolatedAsyncioTestCase):
             b'"output":[{"type":"message","content":[{"type":"output_text","text":"```json\\n{\\"brief\\": \\"Go\\"}\\n```"}]}]}}\n\n'
         )
         usage_log = []
-        with patch(
-            "truman.sdk.httpx.post",
-            return_value=httpx.Response(200, content=sse, request=httpx.Request("POST", "http://fake/responses")),
-        ):
+
+        def gateway(url, headers, **_kwargs):
+            """Refuses a request that names no session, as an observed gateway does."""
+            named = headers.get("x-opencode-session-id")
+            return httpx.Response(200 if named else 503, content=sse, request=httpx.Request("POST", url))
+
+        with patch("truman.sdk.httpx.post", side_effect=gateway):
             ask = make_responses_ask(
                 endpoint="http://fake", api_key="k", model="m1", effort="medium", usage_log=usage_log
             )

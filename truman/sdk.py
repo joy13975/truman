@@ -18,7 +18,7 @@ from typing import Any
 
 import httpx
 
-from .broker import DEFAULT_EFFORT
+from .broker import DEFAULT_EFFORT, inference_headers
 from .cli import RUN_LIMITS
 from .ios_device import (
     DEFAULT_IOS_VIEWPORT,
@@ -647,7 +647,7 @@ def make_responses_ask(
         started = time.monotonic()
         res = httpx.post(
             url,
-            headers={"Authorization": "Bearer " + api_key},
+            headers=inference_headers(api_key, "ses_" + uuid.uuid4().hex[:24]),
             json={
                 "model": model,
                 "store": False,
@@ -829,10 +829,7 @@ class ResponsesExecutor(Executor):
                 started = time.monotonic()
                 res = await client.post(
                     endpoint + "/responses",
-                    headers={
-                        "Authorization": "Bearer " + key,
-                        "x-opencode-session-id": session_id,
-                    },
+                    headers=inference_headers(key, session_id),
                     json={
                         "model": model,
                         "store": False,

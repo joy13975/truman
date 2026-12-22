@@ -20,6 +20,10 @@ def image_name() -> str:
     return os.getenv("TRUMAN_IMAGE") or IMAGE
 
 
+def inference_headers(key, session):
+    return {"Authorization": "Bearer " + key, "x-opencode-session-id": session}
+
+
 def _load_config():
     path = Path(os.environ["TRUMAN_CONFIG"]) if os.getenv("TRUMAN_CONFIG") else DEFAULT_CONFIG_PATH
     if not path.is_file():
@@ -258,7 +262,7 @@ def invoke(job, out):
                 start = time.monotonic()
                 response = httpx.post(
                     endpoint + "/responses",
-                    headers={"Authorization": "Bearer " + key, "x-opencode-session-id": session},
+                    headers=inference_headers(key, session),
                     json=body,
                     timeout=100,
                     trust_env=False,
